@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LoRa Telemetry & Ping Gateway</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        :root {
+            --bg-white: #ffffff;
+            --bg-subtle: #fafafa;
+            --bg-muted: #f5f5f5;
+            --border-light: #e5e5e5;
+            --border-med: #d4d4d4;
+            --text-black: #000000;
+            --text-dark: #262626;
+            --text-body: #404040;
+            --text-muted: #737373;
+            --text-faint: #a3a3a3;
+        }
+
+        *, *::before, *::after {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            letter-spacing: -0.015em;
+        }
+
+        body {
+            min-height: 100vh;
+            background-color: var(--bg-white);
+            color: var(--text-black);
+            -webkit-font-smoothing: antialiased;
+            line-height: 1.5;
+        }
+
+        .tabular-nums { font-variant-numeric: tabular-nums; }
+        .text-black { color: var(--text-black); }
+        .text-dark { color: var(--text-dark); }
+        .text-muted { color: var(--text-muted); }
+        .text-faint { color: var(--text-faint); }
+        .text-xs { font-size: 0.75rem; }
+        .text-right { text-align: right; }
+        .text-center { text-align: center; }
+        .font-medium { font-weight: 500; }
+        .font-semibold { font-weight: 600; }
+        .mb-3 { margin-bottom: 0.75rem; }
+        .flex-center { display: flex; align-items: center; gap: 0.5rem; }
+
+        /* Layout Container */
+        .container {
+            max-width: 80rem;
+            margin: 0 auto;
+            padding: 1rem;
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+        }
+
+        @media (min-width: 640px) {
+            .container { padding: 1.5rem; }
+        }
+
+        /* Header */
+        .header {
+            display: flex;
+            flex-direction: column;
+            border-bottom: 1px solid var(--border-light);
+            padding-bottom: 1rem;
+        }
+
+        @media (min-width: 640px) {
+            .header {
+                flex-direction: row;
+                align-items: center;
+                justify-content: space-between;
+            }
+        }
+
+        .title {
+            font-size: 1.25rem;
+            font-weight: 700;
+            letter-spacing: -0.025em;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .dot-lg {
+            width: 0.5rem;
+            height: 0.5rem;
+            border-radius: 9999px;
+            background: var(--text-black);
+        }
+
+        .dot-sm {
+            width: 0.375rem;
+            height: 0.375rem;
+            border-radius: 9999px;
+            background: var(--text-black);
+        }
+
+        .subtitle {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            margin-top: 0.25rem;
+        }
+
+        .header-badges {
+            margin-top: 0.75rem;
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+        }
+
+        @media (min-width: 640px) {
+            .header-badges { margin-top: 0; }
+        }
+
+        .badge-box {
+            font-size: 0.75rem;
+            background: var(--bg-subtle);
+            border: 1px solid var(--border-light);
+            padding: 0.375rem 0.75rem;
+            border-radius: 0.25rem;
+        }
+
+        .status-online {
+            color: var(--text-dark);
+            font-weight: 500;
+        }
+
+        /* Section Labels */
+        .section-label {
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--text-muted);
+            margin-bottom: 0.75rem;
+        }
+
+        /* Nodes Grid */
+        .nodes-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1rem;
+        }
+
+        @media (min-width: 768px) {
+            .nodes-grid { grid-template-columns: repeat(2, 1fr); }
+        }
+
+        @media (min-width: 1024px) {
+            .nodes-grid { grid-template-columns: repeat(3, 1fr); }
+        }
+
+        .empty-state {
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            padding: 1.5rem;
+            border-radius: 0.25rem;
+            text-align: center;
+            color: var(--text-muted);
+            font-size: 0.875rem;
+        }
+
+        /* Node Card */
+        .node-card {
+            border: 1px solid var(--border-light);
+            background: var(--bg-white);
+            border-radius: 0.25rem;
+            padding: 1.25rem;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+            display: flex;
+            flex-direction: column;
+            gap: 1rem;
+        }
+
+        .node-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+        }
+
+        .node-title {
+            font-size: 0.875rem;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
+        .node-ping-mini {
+            font-size: 10px;
+            color: var(--text-body);
+            border: 1px solid var(--border-med);
+            background: var(--bg-muted);
+            padding: 0 0.375rem;
+            border-radius: 0.25rem;
+        }
+
+        .node-meta {
+            font-size: 11px;
+            color: var(--text-muted);
+            margin-top: 0.125rem;
+        }
+
+        .route-badge {
+            font-size: 0.75rem;
+            padding: 0.125rem 0.5rem;
+            border-radius: 0.25rem;
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            color: var(--text-body);
+        }
+
+        /* RTT Highlight Box */
+        .rtt-box {
+            padding: 0.75rem;
+            border-radius: 0.25rem;
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        .rtt-label {
+            font-size: 10px;
+            text-transform: uppercase;
+            font-weight: 600;
+            color: var(--text-muted);
+            letter-spacing: 0.05em;
+        }
+
+        .rtt-value {
+            font-size: 1.25rem;
+            font-weight: 700;
+        }
+
+        .rtt-unit {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            font-weight: 400;
+        }
+
+        .rtt-waiting {
+            font-size: 0.875rem;
+            color: var(--text-faint);
+            font-weight: 400;
+        }
+
+        .rtt-us {
+            font-size: 10px;
+            color: var(--text-muted);
+        }
+
+        .ping-pill {
+            border: 1px solid var(--border-med);
+            background: var(--bg-muted);
+            color: var(--text-black);
+            padding: 0.125rem 0.5rem;
+            border-radius: 0.25rem;
+            font-size: 11px;
+            font-weight: 500;
+        }
+
+        /* Sensors */
+        .sensors-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 0.5rem;
+            text-align: center;
+        }
+
+        .sensor-box {
+            padding: 0.5rem;
+            border-radius: 0.25rem;
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+        }
+
+        .sensor-label {
+            font-size: 10px;
+            color: var(--text-muted);
+            text-transform: uppercase;
+        }
+
+        .sensor-val {
+            font-size: 1rem;
+            font-weight: 700;
+        }
+
+        .node-footer {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 0.75rem;
+            padding-top: 0.5rem;
+            border-top: 1px solid var(--border-light);
+            color: var(--text-muted);
+        }
+
+        /* Panels & Tables */
+        .panel {
+            border: 1px solid var(--border-light);
+            background: var(--bg-white);
+            border-radius: 0.25rem;
+            padding: 1rem;
+            box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+        }
+
+        .panel-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 0.75rem;
+        }
+
+        .panel-header-border {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 0.75rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 1px solid var(--border-light);
+        }
+
+        .panel-title {
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .table-wrapper {
+            overflow-x: auto;
+        }
+
+        .data-table {
+            width: 100%;
+            text-align: left;
+            font-size: 0.75rem;
+            border-collapse: collapse;
+        }
+
+        .data-table thead {
+            color: var(--text-muted);
+            background: var(--bg-subtle);
+            border-bottom: 1px solid var(--border-light);
+        }
+
+        .data-table th {
+            padding: 0.5rem 0.75rem;
+            font-weight: 500;
+        }
+
+        .data-table td {
+            padding: 0.5rem 0.75rem;
+            border-bottom: 1px solid var(--border-light);
+            color: var(--text-body);
+        }
+
+        .data-table tbody tr:hover {
+            background: var(--bg-subtle);
+        }
+
+        .table-empty {
+            text-align: center;
+            padding: 1rem 0;
+            color: var(--text-faint);
+        }
+
+        .table-route-badge {
+            padding: 0.125rem 0.375rem;
+            border-radius: 0.25rem;
+            font-size: 10px;
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            color: var(--text-body);
+        }
+
+        /* Bottom Grid (Map & Logs) */
+        .bottom-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 1.5rem;
+        }
+
+        @media (min-width: 1024px) {
+            .bottom-grid { grid-template-columns: repeat(3, 1fr); }
+            .map-col { grid-column: span 2; }
+        }
+
+        .gps-badge {
+            font-size: 0.75rem;
+            padding: 0.125rem 0.625rem;
+            border-radius: 0.25rem;
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            color: var(--text-muted);
+        }
+
+        .gps-badge.locked {
+            border-color: var(--border-med);
+            background: var(--bg-muted);
+            color: var(--text-black);
+            font-weight: 500;
+        }
+
+        #map {
+            height: 320px;
+            border-radius: 0.5rem;
+            border: 1px solid var(--border-light);
+        }
+
+        .log-col {
+            display: flex;
+            flex-direction: column;
+        }
+
+        .log-list {
+            flex: 1;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+            padding-right: 0.25rem;
+            max-height: 300px;
+        }
+
+        .log-empty {
+            font-size: 0.75rem;
+            text-align: center;
+            padding: 1rem 0;
+            color: var(--text-faint);
+        }
+
+        .log-item {
+            padding: 0.5rem;
+            border-radius: 0.25rem;
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            font-size: 0.75rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <!-- Header -->
+        <header class="header">
+            <div>
+                <h1 class="title">
+                    <span class="dot-lg"></span>
+                    LoRa Telemetry &amp; Ping Gateway
+                </h1>
+                <p class="subtitle">Real-time microsecond communication speed &amp; field tracking</p>
+            </div>
+            <div class="header-badges">
+                <div class="badge-box flex-center">
+                    <span class="text-muted">Current Time:</span>
+                    <span id="headerClock" class="font-medium tabular-nums">--:--:--</span>
+                </div>
+                <div class="badge-box">
+                    <span class="status-online">RECEIVER ONLINE</span>
+                </div>
+            </div>
+        </header>
+
+        <!-- Node Cards Grid -->
+        <section>
+            <h2 class="section-label">Active LoRa Nodes</h2>
+            <div id="nodesGrid" class="nodes-grid">
+                <div class="empty-state">
+                    Waiting for incoming LoRa packets from /dev/ttyACM0...
+                </div>
+            </div>
+        </section>
+
+        <!-- Live Ping Sessions Feed -->
+        <section class="panel">
+            <div class="panel-header-border">
+                <div class="flex-center">
+                    <span class="dot-sm"></span>
+                    <h2 class="panel-title">Live Ping Sessions</h2>
+                </div>
+                <span class="text-xs text-muted">Microsecond Resolution (&micro;s)</span>
+            </div>
+            <div class="table-wrapper">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Timestamp</th>
+                            <th>Node</th>
+                            <th>Packet</th>
+                            <th>Route</th>
+                            <th class="text-right">Ping (ms)</th>
+                            <th class="text-right">Ping (&micro;s)</th>
+                            <th class="text-right">Signal</th>
+                            <th class="text-center">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="pingSessionBody">
+                        <tr>
+                            <td colspan="8" class="table-empty">No ping sessions recorded yet. Waiting for telemetry with RTT...</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- Map & Recent Packets Grid -->
+        <section class="bottom-grid">
+            <div class="panel map-col">
+                <div class="panel-header">
+                    <h2 class="panel-title">GPS Live Position</h2>
+                    <span id="gpsFixBadge" class="gps-badge">WAITING FIX</span>
+                </div>
+                <div id="map"></div>
+            </div>
+
+            <!-- Recent Log Feed -->
+            <div class="panel log-col">
+                <h2 class="panel-title mb-3">Recent Packets</h2>
+                <div class="log-list" id="recentLogs">
+                    <div class="log-empty">No packet logs yet</div>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <script>
+        // Update live header clock
+        function updateClock() {
+            const now = new Date();
+            const timeStr = now.toLocaleTimeString([], { hour12: false }) + '.' + String(Math.floor(now.getMilliseconds() / 100));
+            const el = document.getElementById('headerClock');
+            if (el) el.innerText = timeStr;
+        }
+        setInterval(updateClock, 100);
+        updateClock();
+
+        // Initialize Map
+        const map = L.map('map').setView([1.467432, 110.428848], 14);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; OpenStreetMap'
+        }).addTo(map);
+
+        const markers = {};
+
+        function formatPingBadge(pingMs) {
+            if (!pingMs || pingMs <= 0) return '<span class="text-faint">--</span>';
+            return `<span class="ping-pill tabular-nums">${pingMs.toFixed(1)} ms</span>`;
+        }
+
+        async function updateDashboard() {
+            try {
+                // Fetch active nodes
+                const res = await fetch('/api/nodes');
+                const nodes = await res.json();
+
+                const grid = document.getElementById('nodesGrid');
+                if (nodes && Object.keys(nodes).length > 0) {
+                    let cardsHtml = '';
+                    for (const [nodeId, d] of Object.entries(nodes)) {
+                        const isRelayed = d.relay && d.relay !== 'Direct';
+                        const timeStr = new Date(d.created_at).toLocaleTimeString();
+                        const dateStr = new Date(d.created_at).toLocaleDateString();
+
+                        cardsHtml += `
+                        <div class="node-card">
+                            <div class="node-header">
+                                <div>
+                                    <div class="node-title">
+                                        <span>Node #${d.node_id}</span>
+                                        ${d.ping_ms > 0 ? `<span class="node-ping-mini tabular-nums">${d.ping_ms.toFixed(1)}ms</span>` : ''}
+                                    </div>
+                                    <div class="node-meta tabular-nums">Pkt #${d.pkt_num} &bull; ${timeStr} (${dateStr})</div>
+                                </div>
+                                <span class="route-badge">
+                                    ${isRelayed ? 'RELAY: ' + d.relay : 'DIRECT'}
+                                </span>
+                            </div>
+
+                            <!-- Ping / Speed Highlight Card -->
+                            <div class="rtt-box">
+                                <div>
+                                    <div class="rtt-label">Round-Trip Latency (Ping)</div>
+                                    <div class="rtt-value tabular-nums">
+                                        ${d.ping_ms > 0 ? d.ping_ms.toFixed(2) + ' <span class="rtt-unit">ms</span>' : '<span class="rtt-waiting">Awaiting ACK...</span>'}
+                                    </div>
+                                    <div class="rtt-us tabular-nums">
+                                        ${d.ping_us > 0 ? '(' + d.ping_us.toLocaleString() + ' &micro;s)' : ''}
+                                    </div>
+                                </div>
+                                <div class="text-right">
+                                    ${formatPingBadge(d.ping_ms)}
+                                </div>
+                            </div>
+
+                            <!-- Sensors Grid -->
+                            <div class="sensors-grid">
+                                <div class="sensor-box">
+                                    <div class="sensor-label">Temp</div>
+                                    <div class="sensor-val tabular-nums">${d.temp}&deg;C</div>
+                                </div>
+                                <div class="sensor-box">
+                                    <div class="sensor-label">Hum</div>
+                                    <div class="sensor-val tabular-nums">${d.hum}%</div>
+                                </div>
+                                <div class="sensor-box">
+                                    <div class="sensor-label">Bat</div>
+                                    <div class="sensor-val tabular-nums">${d.bat}%</div>
+                                </div>
+                            </div>
+
+                            <!-- Link Quality & Timestamp -->
+                            <div class="node-footer">
+                                <div>RSSI: <span class="font-medium text-black tabular-nums">${d.rssi} dBm</span></div>
+                                <div>SNR: <span class="font-medium text-black tabular-nums">${Number(d.snr).toFixed(1)} dB</span></div>
+                                <div class="text-faint tabular-nums">${timeStr}</div>
+                            </div>
+                        </div>`;
+
+                        // Update GPS Marker if valid coordinates exist
+                        const lat = parseFloat(d.lat);
+                        const lon = parseFloat(d.lon);
+                        if (!isNaN(lat) && !isNaN(lon) && (lat !== 0 || lon !== 0)) {
+                            if (!markers[nodeId]) {
+                                markers[nodeId] = L.marker([lat, lon]).addTo(map);
+                            } else {
+                                markers[nodeId].setLatLng([lat, lon]);
+                            }
+                            markers[nodeId].bindPopup("<b>Node #" + d.node_id + "</b><br>Ping: " + (d.ping_ms > 0 ? d.ping_ms.toFixed(1) + "ms" : "--") + "<br>Temp: " + d.temp + "°C | Hum: " + d.hum + "%");
+                            map.panTo([lat, lon]);
+
+                            const badge = document.getElementById('gpsFixBadge');
+                            badge.innerText = d.fix === '1' ? '3D LOCKED' : 'FIX ' + d.fix;
+                            badge.classList.add('locked');
+                        }
+                    }
+                    grid.innerHTML = cardsHtml;
+                }
+
+                // Fetch live ping sessions
+                const pingsRes = await fetch('/api/pings');
+                const pings = await pingsRes.json();
+                const pingTbody = document.getElementById('pingSessionBody');
+                if (pings && pings.length > 0) {
+                    let rowsHtml = '';
+                    pings.slice(0, 10).forEach(p => {
+                        const t = new Date(p.created_at);
+                        const timeFull = t.toLocaleDateString() + ' ' + t.toLocaleTimeString() + '.' + String(Math.floor(t.getMilliseconds() / 10));
+                        rowsHtml += `
+                        <tr>
+                            <td class="text-muted tabular-nums">${timeFull}</td>
+                            <td class="font-semibold text-black">Node #${p.node_id}</td>
+                            <td class="text-muted tabular-nums">#${p.pkt_num}</td>
+                            <td><span class="table-route-badge">${p.relay}</span></td>
+                            <td class="text-right font-semibold text-black tabular-nums">${p.ping_ms.toFixed(2)} ms</td>
+                            <td class="text-right text-muted tabular-nums">${p.ping_us.toLocaleString()} &micro;s</td>
+                            <td class="text-right text-muted tabular-nums">${p.rssi} dBm / ${p.snr.toFixed(1)} dB</td>
+                            <td class="text-center">${formatPingBadge(p.ping_ms)}</td>
+                        </tr>`;
+                    });
+                    pingTbody.innerHTML = rowsHtml;
+                }
+
+                // Fetch recent history table
+                const histRes = await fetch('/api/history');
+                const history = await histRes.json();
+                const logContainer = document.getElementById('recentLogs');
+                if (history && history.length > 0) {
+                    let logHtml = '';
+                    history.slice(0, 15).forEach(h => {
+                        const timeStr = new Date(h.created_at).toLocaleTimeString();
+                        logHtml += `
+                        <div class="log-item">
+                            <span class="font-medium text-black">Node #${h.node_id}</span>
+                            <span class="text-muted tabular-nums">#${h.pkt_num}</span>
+                            <span class="text-dark tabular-nums">${h.ping_ms > 0 ? h.ping_ms.toFixed(1) + 'ms' : h.temp + '°C'}</span>
+                            <span class="text-faint tabular-nums">${timeStr}</span>
+                        </div>`;
+                    });
+                    logContainer.innerHTML = logHtml;
+                }
+            } catch(e) {
+                console.error(e);
+            }
+        }
+
+        setInterval(updateDashboard, 1500);
+        updateDashboard();
+    </script>
+</body>
+</html>
