@@ -96,6 +96,15 @@ unsigned long packetCounter = 0;
 unsigned long lastSendTime = 0;
 unsigned long lastDisplayUpdate = 0;
 
+// Non-blocking Transmission State Machine
+enum TxState {
+  STATE_IDLE,
+  STATE_AWAIT_ACK
+};
+TxState currentTxState = STATE_IDLE;
+unsigned long ackWaitStartTime = 0;
+String lastTransmittedPayload = "";
+
 // GPS State & Telemetry
 String gpsLat = "--";
 String gpsLon = "--";
@@ -148,7 +157,8 @@ void updateStatusLEDs();
 void handleButtons();
 void updateOLED();
 void transmitLoRaPacket();
-void listenForAck();
+void processAckStateMachine();
+void printDiagnostics();
 void applyADR(int ackRssi, float ackSnr, bool success);
 
 void setup() {
@@ -236,6 +246,10 @@ void setup() {
   LoRa.setSpreadingFactor(LORA_SPREADING_FACTOR);
   LoRa.setSignalBandwidth(LORA_SIGNAL_BANDWIDTH);
   LoRa.setSyncWord(LORA_SYNC_WORD);
+  LoRa.enableCrc(); // Enable hardware payload CRC verification
+
+  // Seed pseudo-random generator with analog noise to eliminate boot phase lock
+  randomSeed(analogRead(A1) ^ micros());
 
   Serial.println("[SUCCESS] LoRa Initialized successfully.");
   Serial.println("[INFO] GPS on Serial1 (Pin 13 RX) at 9600 baud.");
@@ -270,9 +284,12 @@ void loop() {
     imuData.available = false;
   }
 
-  // 5. Periodic LoRa transmission & sensor acquisition
+  // 5. Service the non-blocking ACK receive state machine
+  processAckStateMachine();
+
+  // 6. Periodic LoRa transmission & sensor acquisition
   unsigned long currentTime = millis();
-  if (currentTime - lastSendTime >= currentInterval) {
+  if (currentTxState == STATE_IDLE && (currentTime - lastSendTime >= currentInterval)) {
     lastSendTime = currentTime;
     packetCounter++;
     // CAD-assisted / Slotted random backoff jitter window >= Frame ToA (430ms)
@@ -282,7 +299,7 @@ void loop() {
     // Read physical sensors
     readSensors();
 
-    // Transmit packet via LoRa
+    // Transmit packet via LoRa asynchronously
     transmitLoRaPacket();
 
     // Refresh display immediately upon transmission
@@ -291,7 +308,7 @@ void loop() {
     }
   }
 
-  // 6. Periodic display refresh (every 400 ms)
+  // 7. Periodic display refresh (every 400 ms)
   if (oledDetected && (millis() - lastDisplayUpdate >= DISPLAY_INTERVAL)) {
     lastDisplayUpdate = millis();
     updateOLED();
@@ -387,7 +404,7 @@ void parseIMULine(const String& line) {
 }
 
 // -------------------------------------------------------------
-// LoRa Packet Transmission
+// LoRa Packet Transmission & Non-blocking ACK FSM
 // -------------------------------------------------------------
 void transmitLoRaPacket() {
   // Blink Green LED (D3) during transmission
@@ -417,6 +434,8 @@ void transmitLoRaPacket() {
     payload += "|RTT:" + String(lastPingRttUs);
   }
 
+  lastTransmittedPayload = payload;
+
   // Transmit via LoRa P2P
   LoRa.beginPacket();
   LoRa.print(payload);
@@ -425,16 +444,107 @@ void transmitLoRaPacket() {
 
   digitalWrite(LED_GREEN_PIN, LOW);
 
-  // Wait for ACK and execute ADR adjustment
-  listenForAck();
+  // Transition to non-blocking ACK listening state
+  lastPacketAcked = false;
+  currentTxState = STATE_AWAIT_ACK;
+  ackWaitStartTime = millis();
 
+  // Set LoRa to receive mode
+  LoRa.receive();
+}
+
+void processAckStateMachine() {
+  if (currentTxState != STATE_AWAIT_ACK) {
+    return;
+  }
+
+  // Check for received LoRa packet non-blockingly
+  int packetSize = LoRa.parsePacket();
+  if (packetSize) {
+    String ackPayload = "";
+    while (LoRa.available()) {
+      ackPayload += (char)LoRa.read();
+    }
+
+    // Check if ACK belongs to this node & this packet
+    // Expected ACK: "ACK:<nodeId>|PKT:<pktNum>|RSSI:<rssi>|SNR:<snr>"
+    if (ackPayload.startsWith("ACK:")) {
+      int idxPkt = ackPayload.indexOf("|PKT:");
+      int idxRssi = ackPayload.indexOf("|RSSI:");
+      int idxSnr = ackPayload.indexOf("|SNR:");
+
+      if (idxPkt > 0) {
+        String ackNode = ackPayload.substring(4, idxPkt);
+        String ackPktStr = "";
+        if (idxRssi > 0) {
+          ackPktStr = ackPayload.substring(idxPkt + 5, idxRssi);
+        } else {
+          ackPktStr = ackPayload.substring(idxPkt + 5);
+        }
+
+        if (ackNode.toInt() == NODE_ID && (unsigned long)ackPktStr.toInt() == packetCounter) {
+          lastPacketAcked = true;
+          totalAckCount++;
+
+          // Measure high-precision round trip time in microseconds (us) & milliseconds (ms)
+          unsigned long pingEndTimeMicros = micros();
+          if (pingEndTimeMicros >= pingStartTimeMicros) {
+            lastPingRttUs = pingEndTimeMicros - pingStartTimeMicros;
+          } else {
+            // Handle 32-bit micros() rollover (~71 minutes)
+            lastPingRttUs = (0xFFFFFFFF - pingStartTimeMicros) + pingEndTimeMicros + 1;
+          }
+          lastPingRttMs = (float)lastPingRttUs / 1000.0f;
+
+          // Check if relayed
+          int idxRelay = ackPayload.indexOf("|RELAY:");
+          if (idxRelay > 0) {
+            lastPingRoute = ackPayload.substring(idxRelay + 7);
+            int nextPipe = lastPingRoute.indexOf('|');
+            if (nextPipe > 0) lastPingRoute = lastPingRoute.substring(0, nextPipe);
+          } else {
+            lastPingRoute = "Direct";
+          }
+
+          if (idxRssi > 0 && idxSnr > 0) {
+            lastAckRssi = ackPayload.substring(idxRssi + 6, idxSnr).toInt();
+            lastAckSnr = ackPayload.substring(idxSnr + 5).toFloat();
+          } else {
+            lastAckRssi = LoRa.packetRssi();
+            lastAckSnr = LoRa.packetSnr();
+          }
+
+          applyADR(lastAckRssi, lastAckSnr, true);
+          currentTxState = STATE_IDLE;
+          printDiagnostics();
+          if (oledDetected) {
+            updateOLED();
+          }
+          return;
+        }
+      }
+    }
+  }
+
+  // Check timeout without blocking loop
+  if (millis() - ackWaitStartTime >= (unsigned long)ackWaitWindowMs) {
+    applyADR(0, 0, false);
+    currentTxState = STATE_IDLE;
+    printDiagnostics();
+    if (oledDetected) {
+      updateOLED();
+    }
+  }
+}
+
+void printDiagnostics() {
   // Diagnostics printed to Serial Monitor
   Serial.println("------------------------------------------");
   Serial.print("[TX] Packet #");
   Serial.print(packetCounter);
   Serial.println(" sent via LoRa:");
   Serial.print("     Payload   : ");
-  Serial.println(payload);
+  Serial.println(lastTransmittedPayload);
   Serial.print("     Sensors   : Humidity(A2) = ");
   Serial.print(currentHumidity, 1);
   Serial.print("% | Temp = ");
@@ -485,86 +595,6 @@ void transmitLoRaPacket() {
     Serial.println("NO (Missed)");
   }
   Serial.println("------------------------------------------");
-}
-
-// -------------------------------------------------------------
-// ACK Listening & Adaptive Data Rate (ADR)
-// -------------------------------------------------------------
-void listenForAck() {
-  unsigned long startWait = millis();
-  lastPacketAcked = false;
-
-  // Set LoRa to receive mode
-  LoRa.receive();
-
-  while (millis() - startWait < (unsigned long)ackWaitWindowMs) {
-    int packetSize = LoRa.parsePacket();
-    if (packetSize) {
-      String ackPayload = "";
-      while (LoRa.available()) {
-        ackPayload += (char)LoRa.read();
-      }
-
-      // Check if ACK belongs to this node & this packet
-      // Expected ACK: "ACK:<nodeId>|PKT:<pktNum>|RSSI:<rssi>|SNR:<snr>"
-      if (ackPayload.startsWith("ACK:")) {
-        int idxPkt = ackPayload.indexOf("|PKT:");
-        int idxRssi = ackPayload.indexOf("|RSSI:");
-        int idxSnr = ackPayload.indexOf("|SNR:");
-
-        if (idxPkt > 0) {
-          String ackNode = ackPayload.substring(4, idxPkt);
-          String ackPktStr = "";
-          if (idxRssi > 0) {
-            ackPktStr = ackPayload.substring(idxPkt + 5, idxRssi);
-          } else {
-            ackPktStr = ackPayload.substring(idxPkt + 5);
-          }
-
-          if (ackNode.toInt() == NODE_ID && (unsigned long)ackPktStr.toInt() == packetCounter) {
-            lastPacketAcked = true;
-            totalAckCount++;
-
-            // Measure high-precision round trip time in microseconds (us) & milliseconds (ms)
-            unsigned long pingEndTimeMicros = micros();
-            if (pingEndTimeMicros >= pingStartTimeMicros) {
-              lastPingRttUs = pingEndTimeMicros - pingStartTimeMicros;
-            } else {
-              // Handle 32-bit micros() rollover (~71 minutes)
-              lastPingRttUs = (0xFFFFFFFF - pingStartTimeMicros) + pingEndTimeMicros + 1;
-            }
-            lastPingRttMs = (float)lastPingRttUs / 1000.0f;
-
-            // Check if relayed
-            int idxRelay = ackPayload.indexOf("|RELAY:");
-            if (idxRelay > 0) {
-              lastPingRoute = ackPayload.substring(idxRelay + 7);
-              int nextPipe = lastPingRoute.indexOf('|');
-              if (nextPipe > 0) lastPingRoute = lastPingRoute.substring(0, nextPipe);
-            } else {
-              lastPingRoute = "Direct";
-            }
-
-            if (idxRssi > 0 && idxSnr > 0) {
-              lastAckRssi = ackPayload.substring(idxRssi + 6, idxSnr).toInt();
-              lastAckSnr = ackPayload.substring(idxSnr + 5).toFloat();
-            } else {
-              lastAckRssi = LoRa.packetRssi();
-              lastAckSnr = LoRa.packetSnr();
-            }
-
-            applyADR(lastAckRssi, lastAckSnr, true);
-            break;
-          }
-        }
-      }
-    }
-    delay(10);
-  }
-
-  if (!lastPacketAcked) {
-    applyADR(0, 0, false);
-  }
 }
 
 void applyADR(int ackRssi, float ackSnr, bool success) {
