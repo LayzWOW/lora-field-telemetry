@@ -3,7 +3,7 @@
 ---
 
 ## 1) Fixing the timing problem
-The reported 142ms direct to RTT is way below the physical minimum of around 513ms for a 133byte packet at SF8. Before anything else, bring a plan for measuring it with a **logic analyzer**. 
+The reported 142ms direct to RTT is way below the physical minimum (over 1000ms for a ~133byte packet at SF10). Before anything else, bring a plan for measuring it with a **logic analyzer**. 
 
 ## 2) Design the 20 byte binary payload  
 The document has a field layout (node ID, message ID, flags, etc.). Good output would be:

@@ -10,7 +10,7 @@
 // LoRa Frequency: Must match Sender and Receiver (868 MHz)
 #define LORA_FREQUENCY 868E6
 #define LORA_SYNC_WORD 0x12
-#define LORA_SPREADING_FACTOR 8
+#define LORA_SPREADING_FACTOR 10
 #define LORA_SIGNAL_BANDWIDTH 125E3
 
 // Built-in LED on MKR WAN 1310
@@ -49,6 +49,54 @@ void blinkLed(int times, int delayMs) {
     delay(delayMs);
     digitalWrite(LED_PIN, LOW);
     if (i < times - 1) delay(delayMs);
+  }
+}
+
+// -------------------------------------------------------------
+// Hardware Watchdog Timer (SAMD21 WDT) & Reboot Reason Auditing
+// -------------------------------------------------------------
+const char* getResetReasonString(uint8_t rcause) {
+  if (rcause & 0x40) return "SYST RESET";
+  if (rcause & 0x20) return "WATCHDOG";
+  if (rcause & 0x10) return "EXT PIN RESET";
+  if (rcause & 0x08) return "BOD33 BROWNOUT";
+  if (rcause & 0x04) return "BOD12 BROWNOUT";
+  if (rcause & 0x02) return "POR RESET";
+  return "COLD POWER ON";
+}
+
+void logRebootAudit() {
+  uint8_t rcause = PM->RCAUSE.reg;
+  Serial.println("------------------------------------------");
+  Serial.print("[BOOT AUDIT] Repeater Reset Cause: 0x");
+  Serial.print(rcause, HEX);
+  Serial.print(" (");
+  Serial.print(getResetReasonString(rcause));
+  Serial.println(")");
+  Serial.println("------------------------------------------");
+}
+
+void initHardwareWDT() {
+  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);
+  while (GCLK->STATUS.bit.SYNCBUSY);
+  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+  while (GCLK->STATUS.bit.SYNCBUSY);
+  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID(GCLK_CLKCTRL_ID_WDT_Val) | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
+  while (GCLK->STATUS.bit.SYNCBUSY);
+
+  WDT->CTRL.bit.ENABLE = 0;
+  while (WDT->STATUS.bit.SYNCBUSY);
+  WDT->CONFIG.bit.PER = 0xB; // 16s timeout
+  while (WDT->STATUS.bit.SYNCBUSY);
+  WDT->CTRL.bit.ENABLE = 1;
+  while (WDT->STATUS.bit.SYNCBUSY);
+
+  Serial.println("[SAFETY] Hardware Watchdog Timer (WDT) Enabled: 16.0s timeout.");
+}
+
+inline void kickHardwareWDT() {
+  if (!WDT->STATUS.bit.SYNCBUSY) {
+    WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;
   }
 }
 
@@ -137,6 +185,10 @@ void setup() {
   // Seed random generator with analog noise to eliminate boot phase lock
   randomSeed(analogRead(A1) ^ micros());
 
+  // Log Reset Reason & Arm Hardware Watchdog
+  logRebootAudit();
+  initHardwareWDT();
+
   Serial.println("[SUCCESS] LoRa Initialized successfully.");
   Serial.println("Listening for sensor packets to repeat...");
   Serial.println("------------------------------------------");
@@ -145,6 +197,8 @@ void setup() {
 }
 
 void loop() {
+  kickHardwareWDT();
+
   int packetSize = LoRa.parsePacket();
   if (packetSize) {
     String payload = "";

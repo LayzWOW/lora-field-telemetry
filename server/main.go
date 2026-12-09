@@ -31,6 +31,7 @@ type TelemetryRecord struct {
 	Lat       string    `json:"lat"`
 	Lon       string    `json:"lon"`
 	Fix       string    `json:"fix"`
+	Message   string    `json:"message"`
 	Relay     string    `json:"relay"`
 	PingUs    int64     `json:"ping_us"`
 	PingMs    float64   `json:"ping_ms"`
@@ -77,6 +78,7 @@ func initDB() {
 		lat TEXT,
 		lon TEXT,
 		fix TEXT,
+		message TEXT DEFAULT '',
 		relay TEXT,
 		ping_us INTEGER DEFAULT 0,
 		ping_ms REAL DEFAULT 0,
@@ -103,6 +105,7 @@ func initDB() {
 
 	db.Exec("ALTER TABLE telemetry ADD COLUMN ping_us INTEGER DEFAULT 0;")
 	db.Exec("ALTER TABLE telemetry ADD COLUMN ping_ms REAL DEFAULT 0;")
+	db.Exec("ALTER TABLE telemetry ADD COLUMN message TEXT DEFAULT '';")
 
 	log.Println("[DB] SQLite database initialized (telemetry.db)")
 }
@@ -146,6 +149,15 @@ func recordPingSession(nodeId, pktNum, relay string, pingUs int64, pingMs float6
 	}
 }
 
+var presetMessages = map[string]string{
+	"1": "EMERGENCY: SOS HELP",
+	"2": "INJURY: MEDICAL NEED",
+	"3": "LOST: NEED NAV HELP",
+	"4": "BAD WEATHER: SHELTER",
+	"5": "LOW SUPPLIES / WATER",
+	"6": "ALL OK: AT CHECKPOINT",
+}
+
 func parseAndSave(rawLine string, rssi int, snr float64) {
 	node := extractField(rawLine, "NODE:")
 	pkt := extractField(rawLine, "PKT:")
@@ -155,6 +167,12 @@ func parseAndSave(rawLine string, rssi int, snr float64) {
 	lat := extractField(rawLine, "LAT:")
 	lon := extractField(rawLine, "LON:")
 	fix := extractField(rawLine, "FIX:")
+	message := extractField(rawLine, "MSG:")
+	if message == "--" {
+		message = ""
+	} else if expanded, ok := presetMessages[message]; ok {
+		message = expanded
+	}
 	relay := extractField(rawLine, "RELAY:")
 	if relay == "--" {
 		relay = "Direct"
@@ -178,6 +196,7 @@ func parseAndSave(rawLine string, rssi int, snr float64) {
 		Lat:       lat,
 		Lon:       lon,
 		Fix:       fix,
+		Message:   message,
 		Relay:     relay,
 		PingUs:    pingUs,
 		PingMs:    pingMs,
@@ -188,9 +207,14 @@ func parseAndSave(rawLine string, rssi int, snr float64) {
 	}
 
 	liveLock.Lock()
-	if prev, exists := liveData[node]; exists && pingUs == 0 && prev.PingUs > 0 {
-		record.PingUs = prev.PingUs
-		record.PingMs = prev.PingMs
+	if prev, exists := liveData[node]; exists {
+		if pingUs == 0 && prev.PingUs > 0 {
+			record.PingUs = prev.PingUs
+			record.PingMs = prev.PingMs
+		}
+		if message == "" && prev.Message != "" {
+			record.Message = prev.Message
+		}
 	}
 	liveData[node] = record
 	liveLock.Unlock()
@@ -199,9 +223,9 @@ func parseAndSave(rawLine string, rssi int, snr float64) {
 		recordPingSession(node, pkt, relay, pingUs, pingMs, rssi, snr, record.CreatedAt)
 	}
 
-	insertSQL := `INSERT INTO telemetry(node_id, pkt_num, temp, hum, bat, lat, lon, fix, relay, ping_us, ping_ms, rssi, snr, raw, created_at)
-	VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	res, err := db.Exec(insertSQL, node, pkt, temp, hum, bat, lat, lon, fix, relay, pingUs, pingMs, rssi, snr, rawLine, record.CreatedAt)
+	insertSQL := `INSERT INTO telemetry(node_id, pkt_num, temp, hum, bat, lat, lon, fix, message, relay, ping_us, ping_ms, rssi, snr, raw, created_at)
+	VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	res, err := db.Exec(insertSQL, node, pkt, temp, hum, bat, lat, lon, fix, message, relay, pingUs, pingMs, rssi, snr, rawLine, record.CreatedAt)
 	if err != nil {
 		log.Printf("[DB ERROR] Insert failed: %v", err)
 	} else {
@@ -341,7 +365,7 @@ func main() {
 	})
 
 	http.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := db.Query(`SELECT id, node_id, pkt_num, temp, hum, bat, lat, lon, fix, relay, ping_us, ping_ms, rssi, snr, raw, created_at 
+		rows, err := db.Query(`SELECT id, node_id, pkt_num, temp, hum, bat, lat, lon, fix, COALESCE(message, ''), relay, ping_us, ping_ms, rssi, snr, raw, created_at 
 		FROM telemetry ORDER BY id DESC LIMIT 50`)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -353,7 +377,7 @@ func main() {
 		for rows.Next() {
 			var rec TelemetryRecord
 			rows.Scan(&rec.ID, &rec.NodeID, &rec.PktNum, &rec.Temp, &rec.Hum, &rec.Bat,
-			&rec.Lat, &rec.Lon, &rec.Fix, &rec.Relay, &rec.PingUs, &rec.PingMs, &rec.RSSI, &rec.SNR, &rec.Raw, &rec.CreatedAt)
+			&rec.Lat, &rec.Lon, &rec.Fix, &rec.Message, &rec.Relay, &rec.PingUs, &rec.PingMs, &rec.RSSI, &rec.SNR, &rec.Raw, &rec.CreatedAt)
 			list = append(list, rec)
 		}
 

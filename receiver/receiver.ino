@@ -14,7 +14,7 @@
 // LoRa Frequency: Must match the sender (868E6, 915E6, 433E6, etc.)
 #define LORA_FREQUENCY 868E6
 #define LORA_SYNC_WORD 0x12
-#define LORA_SPREADING_FACTOR 8
+#define LORA_SPREADING_FACTOR 10
 #define LORA_SIGNAL_BANDWIDTH 125E3
 
 // 16x2 I2C LCD Configuration using hd44780 library
@@ -38,20 +38,20 @@ unsigned long lastDebounceTimeNext = 0;
 unsigned long lastDebounceTimePrev = 0;
 const unsigned long DEBOUNCE_DELAY = 50; // ms
 
-// Menu Navigation (6 Pages tailored for 16x2 characters)
+// Menu Navigation (7 Pages tailored for 16x2 characters)
 // Page 0: Summary     -> L1: "N:<id> PKT:<num>"  | L2: "RSSI:<r> SNR:<s>"
 // Page 1: Environment -> L1: "CLIMATE DATA"     | L2: "T:<temp>C H:<hum>%"
 // Page 2: GPS Lat/Lon -> L1: "LT:<lat>"          | L2: "LN:<lon>"
 // Page 3: GPS Status  -> L1: "FIX:<fix>"         | L2: "VIA:<relay>"
 // Page 4: System Info -> L1: "BAT:<bat>%"        | L2: "RX:<cnt> U:<s>s"
 // Page 5: Geodesic    -> L1: "BASE DISTANCE"     | L2: "D:<dist>km B:<bearing>deg"
-const int TOTAL_PAGES = 6;
+// Page 6: Hiker Msg   -> L1: "HIKER MESSAGE"     | L2: "<message text>"
+const int TOTAL_PAGES = 7;
 int currentPage = 0;
 
 // Base Camp Reference Coordinates (for Great-Circle Haversine calculations)
-// Set to real base camp reference coordinates: Latitude 1.467432 N, Longitude 110.428848 E
-const double BASE_CAMP_LAT = 1.467432;
-const double BASE_CAMP_LON = 110.428848;
+const double BASE_CAMP_LAT = 1.4675164890005852;
+const double BASE_CAMP_LON = 110.42939114341712;
 
 // Deduplication tracking at receiver (prevents double-counting direct and relayed copies)
 #define RX_DEDUP_CACHE_SIZE 64
@@ -92,6 +92,59 @@ bool rfFilterInit  = false;
 float calculatedDistanceKm = 0.0f;
 float calculatedBearingDeg = 0.0f;
 
+// -------------------------------------------------------------
+// Hardware Watchdog Timer (SAMD21 WDT) & Reset Log Architecture
+// -------------------------------------------------------------
+char lastResetDesc[16] = "COLD BOOT";
+
+const char* getResetReasonString(uint8_t rcause) {
+  if (rcause & 0x40) return "SYST RESET";
+  if (rcause & 0x20) return "WATCHDOG";
+  if (rcause & 0x10) return "EXT PIN RESET";
+  if (rcause & 0x08) return "BOD33 BROWNOUT";
+  if (rcause & 0x04) return "BOD12 BROWNOUT";
+  if (rcause & 0x02) return "POR RESET";
+  return "COLD POWER ON";
+}
+
+void logRebootAudit() {
+  uint8_t rcause = PM->RCAUSE.reg;
+  strncpy(lastResetDesc, getResetReasonString(rcause), sizeof(lastResetDesc) - 1);
+  lastResetDesc[sizeof(lastResetDesc) - 1] = '\0';
+
+  Serial.println("------------------------------------------");
+  Serial.print("[BOOT AUDIT] Receiver Reset Cause: 0x");
+  Serial.print(rcause, HEX);
+  Serial.print(" (");
+  Serial.print(lastResetDesc);
+  Serial.println(")");
+  Serial.println("------------------------------------------");
+}
+
+void initHardwareWDT() {
+  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4);
+  while (GCLK->STATUS.bit.SYNCBUSY);
+  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+  while (GCLK->STATUS.bit.SYNCBUSY);
+  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID(GCLK_CLKCTRL_ID_WDT_Val) | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
+  while (GCLK->STATUS.bit.SYNCBUSY);
+
+  WDT->CTRL.bit.ENABLE = 0;
+  while (WDT->STATUS.bit.SYNCBUSY);
+  WDT->CONFIG.bit.PER = 0xB; // 16s timeout
+  while (WDT->STATUS.bit.SYNCBUSY);
+  WDT->CTRL.bit.ENABLE = 1;
+  while (WDT->STATUS.bit.SYNCBUSY);
+
+  Serial.println("[SAFETY] Hardware Watchdog Timer (WDT) Enabled: 16.0s timeout.");
+}
+
+inline void kickHardwareWDT() {
+  if (!WDT->STATUS.bit.SYNCBUSY) {
+    WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;
+  }
+}
+
 // Parsed Telemetry Data from Sender
 String parsedNodeId = "--";
 String parsedPktNum = "--";
@@ -102,6 +155,7 @@ String parsedLat    = "--";
 String parsedLon    = "--";
 String parsedFix    = "--";
 String parsedRelay  = "--";
+String parsedMsg    = "--";
 String parsedRtt    = "--"; // Measured RTT in us
 float parsedRttMs   = 0.0;  // Measured RTT in ms
 
@@ -160,6 +214,10 @@ void setup() {
   // Seed random generator with analog noise to eliminate boot phase lock
   randomSeed(analogRead(A1) ^ micros());
 
+  // Log Reset Reason & Arm Hardware Watchdog
+  logRebootAudit();
+  initHardwareWDT();
+
   Serial.println("[SUCCESS] LoRa Initialized successfully.");
 
   // 2. Initialize PCF8574T 16x2 LCD using hd44780 architecture
@@ -191,6 +249,8 @@ void setup() {
 }
 
 void loop() {
+  kickHardwareWDT();
+
   // 1. Check for incoming LoRa packet (polling mode)
   int packetSize = LoRa.parsePacket();
   if (packetSize) {
@@ -273,6 +333,10 @@ void loop() {
     Serial.print(" % | Bat: ");
     Serial.print(parsedBat);
     Serial.println(" %");
+    if (parsedMsg != "--") {
+      Serial.print("     Message    : ");
+      Serial.println(parsedMsg);
+    }
     Serial.print("     RF Quality : RSSI = ");
     Serial.print(lastRssi);
     Serial.print(" dBm | SNR = ");
@@ -328,6 +392,17 @@ String extractField(const String& data, const String& key) {
   return data.substring(valStart, valEnd);
 }
 
+// Preset messages lookup table for expanding compact message codes (MSG:1..6)
+const char* const RECV_PRESET_MSGS[] = {
+  "EMERGENCY: SOS HELP",
+  "INJURY: MEDICAL NEED",
+  "LOST: NEED NAV HELP",
+  "BAD WEATHER: SHELTER",
+  "LOW SUPPLIES / WATER",
+  "ALL OK: AT CHECKPOINT"
+};
+const int NUM_RECV_PRESETS = 6;
+
 void parsePayload(const String& payload) {
   String node  = extractField(payload, "NODE:");
   String pkt   = extractField(payload, "PKT:");
@@ -337,6 +412,7 @@ void parsePayload(const String& payload) {
   String lat   = extractField(payload, "LAT:");
   String lon   = extractField(payload, "LON:");
   String fix   = extractField(payload, "FIX:");
+  String msg   = extractField(payload, "MSG:");
   String relay = extractField(payload, "RELAY:");
   String rtt   = extractField(payload, "RTT:");
 
@@ -348,6 +424,15 @@ void parsePayload(const String& payload) {
   if (lat   != "--") parsedLat    = lat;
   if (lon   != "--") parsedLon    = lon;
   if (fix   != "--") parsedFix    = fix;
+  if (msg   != "--") {
+    // If msg is a compact numeric code (1..6), expand it to the full descriptive text
+    int code = msg.toInt();
+    if (code >= 1 && code <= NUM_RECV_PRESETS) {
+      parsedMsg = RECV_PRESET_MSGS[code - 1];
+    } else {
+      parsedMsg = msg; // Fallback to raw text if already descriptive
+    }
+  }
   parsedRelay = (relay != "--") ? relay : "Direct";
   if (rtt != "--") {
     parsedRtt = rtt;
@@ -416,7 +501,7 @@ void updateLCD() {
       // Line 2: -78dBm  7.5dB
       line1 = "N:" + parsedNodeId + " #" + parsedPktNum;
       while (line1.length() < 11) line1 += " ";
-      line1 += "[1/5]";
+      line1 += "[1/7]";
 
       if (totalPacketsReceived > 0) {
         if (parsedRtt != "--") {
@@ -434,7 +519,7 @@ void updateLCD() {
       // --- Page 2: Environment / Sensors ---
       // Line 1: CLIMATE    [2/5]
       // Line 2: 24.5C  61.2%
-      line1 = "CLIMATE    [2/5]";
+      line1 = "CLIMATE    [2/7]";
       line2 = parsedTemp + "C  " + parsedHum + "%";
       break;
     }
@@ -455,27 +540,27 @@ void updateLCD() {
       String fixDesc = (parsedFix == "1") ? "LOCK" : ((parsedFix == "SIM") ? "SIM" : "SEARCH");
       line1 = "FIX:" + fixDesc;
       while (line1.length() < 11) line1 += " ";
-      line1 += "[4/5]";
+      line1 += "[4/7]";
       line2 = "VIA:" + parsedRelay;
       break;
     }
 
     case 4: {
-      // --- Page 5: System / Power ---
-      // Line 1: BAT:100%   [5/6]
-      // Line 2: RX:42 U:120s
+      // --- Page 5: System / Power & Boot Reason ---
+      // Line 1: BAT:100%   [5/7]
+      // Line 2: RX:42 RST:WDT
       line1 = "BAT:" + parsedBat + "%";
       while (line1.length() < 11) line1 += " ";
-      line1 += "[5/6]";
-      line2 = "RX:" + String(totalPacketsReceived) + " U:" + String(millis() / 1000) + "s";
+      line1 += "[5/7]";
+      line2 = "RX:" + String(totalPacketsReceived) + " " + String(lastResetDesc).substring(0, 8);
       break;
     }
 
     case 5: {
       // --- Page 6: Great-Circle Geodesics (Haversine & Bearing) ---
-      // Line 1: DISTANCE   [6/6]
+      // Line 1: RANGE/BRG  [6/7]
       // Line 2: 1.25km  B:045d
-      line1 = "RANGE/BRG  [6/6]";
+      line1 = "RANGE/BRG  [6/7]";
       if (parsedFix == "1" && calculatedDistanceKm > 0.001f) {
         char buf[17];
         snprintf(buf, sizeof(buf), "%4.2fkm B:%03dd", calculatedDistanceKm, (int)calculatedBearingDeg);
@@ -483,6 +568,15 @@ void updateLCD() {
       } else {
         line2 = "NO GPS FIX LOCK";
       }
+      break;
+    }
+
+    case 6: {
+      // --- Page 7: Hiker Message / Emergency ---
+      // Line 1: HIKER MSG  [7/7]
+      // Line 2: <message text>
+      line1 = "HIKER MSG  [7/7]";
+      line2 = (parsedMsg != "--") ? parsedMsg : "No Active Msg";
       break;
     }
   }

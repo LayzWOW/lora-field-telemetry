@@ -21,7 +21,7 @@ flowchart TD
         NAV["4-Button Navigation\nD1(U), D2(D), D6(L), D7(R)"] --> S_MCU
         S_MCU -->|I2C Bus 0x3C| OLED["SSD1306 128x64 OLED\n5-Page Menu Hierarchy"]
         S_MCU -->|GPIO Status| LEDS["Status LEDs\nGreen(TX), Yellow(Lock), Red(Search)"]
-        S_MCU -->|SX1276 SPI| S_RF["LoRa SX1276 Radio\n868 MHz | SF8 | 125 kHz"]
+        S_MCU -->|SX1276 SPI| S_RF["LoRa SX1276 Radio\n868 MHz | SF10 | 125 kHz"]
     end
 
     subgraph RF_Propagation ["Wireless Mesh Links (868 MHz)"]
@@ -142,7 +142,7 @@ An IMU watchdog monitors telemetry reception: if no valid IMU sentence arrives f
 ### 4.1 RF Physical Layer Configuration
 * **Carrier Frequency**: `868.0 MHz`
 * **Modulation**: LoRa Chirp Spread Spectrum (CSS)
-* **Spreading Factor (SF)**: `8` (Locked across Sender, Repeater, and Receiver to guarantee frame synchronization)
+* **Spreading Factor (SF)**: `10` (Locked across Sender, Repeater, and Receiver to guarantee frame synchronization)
 * **Signal Bandwidth (BW)**: `125.0 kHz`
 * **Sync Word**: `0x12` (Private network isolation)
 * **Error Coding Rate (CR)**: `4/5`
@@ -151,7 +151,7 @@ An IMU watchdog monitors telemetry reception: if no valid IMU sentence arrives f
 ### 4.2 Telemetry Packet Format (Sender $\rightarrow$ Base Camp / Repeater)
 Piped key-value format engineered for low overhead and fast parsing:
 ```text
-NODE:3|PKT:245|TEMP:24.2|HUM:63.5|BAT:96|LAT:1.467432|LON:110.428848|FIX:1|ACC:0.04,0.97,0.12|GYR:0.1,-0.2,0.0|SF:8|PWR:17|RTT:142350
+NODE:3|PKT:245|TEMP:24.2|HUM:63.5|BAT:96|LAT:1.467432|LON:110.428848|FIX:1|ACC:0.04,0.97,0.12|GYR:0.1,-0.2,0.0|SF:10|PWR:17|RTT:142350
 ```
 
 | Field Key | Type | Description |
@@ -166,7 +166,7 @@ NODE:3|PKT:245|TEMP:24.2|HUM:63.5|BAT:96|LAT:1.467432|LON:110.428848|FIX:1|ACC:0
 | `FIX:` | Char / String | `1` = 3D Lock, `0` = Searching |
 | `ACC:` | Float x 3 | Accelerometer readings ($a_x, a_y, a_z$ in $g$) |
 | `GYR:` | Float x 3 | Gyroscope readings ($g_x, g_y, g_z$ in deg/s) |
-| `SF:` | Integer | Current Spreading Factor (`8`) |
+| `SF:` | Integer | Current Spreading Factor (`10`) |
 | `PWR:` | Integer | Current transmit power in dBm (`17` or `20`) |
 | `RTT:` | Unsigned Long | Last measured round-trip time in microseconds ($\mu s$) |
 
@@ -211,7 +211,7 @@ To measure link propagation and relay overhead accurately without external test 
 
 ### 5.2 Adaptive Power Control (ADR)
 To maintain link margin under canopy attenuation while extending battery life:
-* Spreading Factor is locked at `SF8` to guarantee that nodes never desynchronize modulation.
+* Spreading Factor is locked at `SF10` to guarantee that nodes never desynchronize modulation.
 * Transmit power is dynamically adapted based on ACK reception:
   - **Nominal Power (17 dBm)**: Active under solid RF conditions ($\ge 3$ consecutive successful ACKs).
   - **Boost Power (20 dBm)**: Triggered when $\ge 2$ consecutive ACKs are missed, providing a +3 dBm link budget expansion (doubling effective radiated power) to penetrate foliage or terrain boundaries.
@@ -256,7 +256,7 @@ The sender features a 5-page display menu with debounced 4-button navigation:
      - *Sub-view 1*: Detailed Accelerometer axes ($g$).
      - *Sub-view 2*: Detailed Gyroscope axes ($\text{deg/s}$).
   4. **Page 3: GPS Telemetry**: Fix status, tracked satellite count, formatted Latitude and Longitude.
-  5. **Page 4: Radio & Ping Telemetry**: Modulation parameters (SF8, TX Power dBm), measured Ping RTT in ms and $\mu s$, route path (`Direct` vs `Relay: 99`), and ACK success ratio (`totalAckCount / packetCounter`).
+  5. **Page 4: Radio & Ping Telemetry**: Modulation parameters (SF10, TX Power dBm), measured Ping RTT in ms and $\mu s$, route path (`Direct` vs `Relay: 99`), and ACK success ratio (`totalAckCount / packetCounter`).
 
 ### 6.2 Receiver LCD Interface (PCF8574T 16x2)
 Operates via the `hd44780` library with standard 100 kHz I2C clock to eliminate SAMD21 timing corruption:
@@ -402,7 +402,7 @@ Field validation is structured into 6 distinct operational scenarios to measure 
 2. **Packet Delivery Ratio (PDR)**:
    $$\text{PDR} = \left(\frac{\text{Packets Received at Base}}{\text{Packets Transmitted by Hiker}}\right) \times 100\%$$
 3. **Link Budget & SNR Floor**:
-   At SF8 and BW 125 kHz, SX1276 receiver sensitivity limit is **-123 dBm** with minimum demodulation SNR of **-7.5 dB**.
+   At SF10 and BW 125 kHz, SX1276 receiver sensitivity limit is **-132 dBm** with minimum demodulation SNR of **-15.0 dB**.
 
 ---
 

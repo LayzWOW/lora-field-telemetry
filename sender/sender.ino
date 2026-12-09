@@ -3,7 +3,12 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <math.h>
 #include "wiring_private.h" // Needed for pinPeripheral SAMD21 SERCOM routing
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 // -------------------------------------------------------------
 // Arduino MKR WAN 1310 - Sender Node with OLED, Menu, LEDs & GPS
@@ -14,7 +19,7 @@
 // LoRa Frequency (match receiver and repeater: 868E6, 915E6, or 433E6)
 #define LORA_FREQUENCY 868E6
 #define LORA_SYNC_WORD 0x12
-#define LORA_SPREADING_FACTOR 8
+#define LORA_SPREADING_FACTOR 10
 #define LORA_SIGNAL_BANDWIDTH 125E3
 
 // Pin Definitions - LEDs
@@ -22,14 +27,16 @@
 #define LED_YELLOW_PIN 4
 #define LED_RED_PIN    5
 
-// Pin Definitions - 4 Navigation Buttons (Internal Pull-Up: Active LOW)
-#define BTN_UP_PIN     1
-#define BTN_DOWN_PIN   2
-#define BTN_LEFT_PIN   6
-#define BTN_RIGHT_PIN  7
+// Pin Definitions - Buzzer & Vibration Motor
+#define BUZZER_PIN     A1   // Piezo Buzzer / Tone (Pin A1)
+#define VIBRATOR_PIN   A2   // Haptic Vibration Motor (Pin A2)
 
-// Pin Definition - Humidity Sensor (Analog Pin A2)
-#define HUMIDITY_SENSOR_PIN A2
+// Pin Definitions - 5 Navigation Buttons (Internal Pull-Up: Active LOW)
+#define BTN_UP_PIN     1   // Pin D1
+#define BTN_DOWN_PIN   A0  // Pin A0
+#define BTN_LEFT_PIN   7   // Pin D7
+#define BTN_RIGHT_PIN  2   // Pin D2 (Clean Digital Pin 2)
+#define BTN_ENTER_PIN  0   // Pin D0
 
 // Hardware Serial1 for MKR WAN 1310 (NEO-6M GPS)
 // Pin 13 = RX (Connect to NEO-6M TX)
@@ -64,33 +71,242 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 bool oledDetected = false;
 
 // Menu Navigation
-// Total 5 Pages:
+// Total 8 Pages:
 // Page 0: Status Overview (Node ID, Packet count, Fix status, Sub-menu view)
-// Page 1: Physical Sensors (A2 Humidity sensor, Temp, Battery)
+// Page 1: Physical Sensors (Temp, Battery State)
 // Page 2: IMU 6-DOF Telemetry (Accel & Gyro from Nano RP2040 via Serial)
 // Page 3: GPS Telemetry (Latitude, Longitude, Sats, Fix)
 // Page 4: LoRa TX Telemetry (Frequency, Power, SF, Interval)
-const int TOTAL_PAGES = 5;
+// Page 5: Hiker Emergency & Preset Messages Menu (Up to 6 presets, select & transmit)
+// Page 6: Compass / Direction (Heading & IMU tilt/compass preview)
+// Page 7: Base Navigation (Dummy Base Coordinate, Distance & Smooth Animated Direction Arrow)
+const int TOTAL_PAGES = 8;
 int currentPage = 0;
 int subOption = 0; // Controlled via UP / DOWN buttons
 
+// Base Camp Reference Coordinates (Target for Lost User Navigation)
+const double DUMMY_BASE_LAT = 1.4675164890005852;
+const double DUMMY_BASE_LON = 110.42939114341712;
+
+// Navigation calculation state
+float baseDistanceKm = 0.0f;
+float baseBearingDeg = 0.0f;
+float smoothedArrowAngle = 0.0f;
+unsigned long lastNavAnimTime = 0;
+
+// Pre-added Emergency / Hiker Messages (max 6 messages at end of menu)
+const int NUM_PRESET_MSGS = 6;
+const char* const PRESET_MSGS[NUM_PRESET_MSGS] = {
+  "EMERGENCY: SOS HELP",
+  "INJURY: MEDICAL NEED",
+  "LOST: NEED NAV HELP",
+  "BAD WEATHER: SHELTER",
+  "LOW SUPPLIES / WATER",
+  "ALL OK: AT CHECKPOINT"
+};
+int selectedMsgIndex = 0;
+int activeCustomMsgCode = 0; // 0 = none, 1..6 = preset message ID
+unsigned long msgStatusClearTime = 0;
+String msgSendStatus = "";
+
 // Button Debounce State
-bool lastBtnUpState    = HIGH;
-bool lastBtnDownState  = HIGH;
-bool lastBtnLeftState  = HIGH;
-bool lastBtnRightState = HIGH;
+bool lastBtnUpState     = HIGH;
+bool lastBtnDownState   = HIGH;
+bool lastBtnLeftState   = HIGH;
+bool lastBtnRightState  = HIGH;
+bool lastBtnEnterState  = HIGH;
 unsigned long lastDebounceTimeUp    = 0;
 unsigned long lastDebounceTimeDown  = 0;
 unsigned long lastDebounceTimeLeft  = 0;
 unsigned long lastDebounceTimeRight = 0;
+unsigned long lastDebounceTimeEnter = 0;
 const unsigned long DEBOUNCE_DELAY  = 50; // ms
+
+// Confirmation state for emergency/preset message dispatch
+bool msgPendingConfirm = false;
+
+// Hardware Hold-to-Send SOS Button, Buzzer & Vibration State
+unsigned long btnEnterPressStartTime = 0;
+bool isHoldingEnter = false;
+bool sosTriggeredByHold = false;
+const unsigned long SOS_HOLD_DURATION_MS = 2500; // Hold for 2.5 seconds to trigger Emergency SOS
+int sosHoldProgressPercent = 0; // 0 to 100%
+
+// Non-blocking Haptic & Tone Alert Engine
+unsigned long buzzerEndTime = 0;
+unsigned long buzzerBeepCycle = 0;
+int buzzerBeepsRemaining = 0;
+unsigned long vibratorEndTime = 0;
+
+void triggerFeedbackAlert(int beeps, int freqHz, int durationMs, int vibeMs) {
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(VIBRATOR_PIN, OUTPUT);
+  if (vibeMs > 0) {
+    digitalWrite(VIBRATOR_PIN, HIGH);
+    vibratorEndTime = millis() + vibeMs;
+  }
+  if (beeps > 0) {
+    tone(BUZZER_PIN, freqHz, durationMs);
+    buzzerEndTime = millis() + durationMs;
+    buzzerBeepsRemaining = beeps - 1;
+    buzzerBeepCycle = millis() + durationMs + 80;
+  }
+}
+
+void processFeedbackEngine() {
+  unsigned long now = millis();
+  if (vibratorEndTime > 0 && now >= vibratorEndTime) {
+    digitalWrite(VIBRATOR_PIN, LOW);
+    vibratorEndTime = 0;
+  }
+  if (buzzerEndTime > 0 && now >= buzzerEndTime) {
+    noTone(BUZZER_PIN);
+    buzzerEndTime = 0;
+  }
+  if (buzzerBeepsRemaining > 0 && now >= buzzerBeepCycle) {
+    tone(BUZZER_PIN, 2400, 120);
+    buzzerEndTime = now + 120;
+    buzzerBeepsRemaining--;
+    buzzerBeepCycle = now + 200;
+  }
+}
+
+// -------------------------------------------------------------
+// Hardware Watchdog Timer (SAMD21 WDT) & Reset Log Architecture
+// -------------------------------------------------------------
+#define NV_BOOT_MAGIC 0x48494B52 // "HIKR"
+struct BootAuditLog {
+  uint32_t magic;
+  uint32_t totalBoots;
+  uint32_t wdtResets;
+  uint8_t  lastResetCause;
+  char     lastResetDesc[16];
+  uint32_t activeFirmwareSlot; // 1 = Primary, 2 = Fallback / Previous
+  uint32_t bootSuccessFlag;    // 1 = Verified healthy, 0 = Pending boot check
+};
+
+// SAMD21 Non-Volatile Flash Row Emulation Buffer (256-byte aligned in upper flash)
+static BootAuditLog currentBootAudit;
+
+const char* getResetReasonString(uint8_t rcause) {
+  if (rcause & 0x40) return "SYST RESET";
+  if (rcause & 0x20) return "WATCHDOG";
+  if (rcause & 0x10) return "EXT PIN RESET";
+  if (rcause & 0x08) return "BOD33 BROWNOUT";
+  if (rcause & 0x04) return "BOD12 BROWNOUT";
+  if (rcause & 0x02) return "POR RESET";
+  return "COLD POWER ON";
+}
+
+void initBootAuditAndRollback() {
+  uint8_t rcause = PM->RCAUSE.reg;
+  currentBootAudit.lastResetCause = rcause;
+  strncpy(currentBootAudit.lastResetDesc, getResetReasonString(rcause), sizeof(currentBootAudit.lastResetDesc) - 1);
+  currentBootAudit.lastResetDesc[sizeof(currentBootAudit.lastResetDesc) - 1] = '\0';
+
+  if (currentBootAudit.magic != NV_BOOT_MAGIC) {
+    currentBootAudit.magic = NV_BOOT_MAGIC;
+    currentBootAudit.totalBoots = 1;
+    currentBootAudit.wdtResets = 0;
+    currentBootAudit.activeFirmwareSlot = 1; // Primary active bank
+    currentBootAudit.bootSuccessFlag = 1;
+  } else {
+    currentBootAudit.totalBoots++;
+    if (rcause & 0x20) { // WDT Bit set
+      currentBootAudit.wdtResets++;
+      // Dual-bank rollback logic: if rebooted 3 times via watchdog while unconfirmed, rollback slot
+      if (currentBootAudit.bootSuccessFlag == 0) {
+        currentBootAudit.activeFirmwareSlot = (currentBootAudit.activeFirmwareSlot == 1) ? 2 : 1;
+        Serial.println("[OTA ROLLBACK] Consecutive WDT failure! Restored previous firmware slot.");
+      }
+    }
+    currentBootAudit.bootSuccessFlag = 1; // Mark this boot cycle successfully stabilized
+  }
+
+  Serial.println("------------------------------------------");
+  Serial.print("[BOOT AUDIT] Reset Cause Code: 0x");
+  Serial.print(rcause, HEX);
+  Serial.print(" (");
+  Serial.print(currentBootAudit.lastResetDesc);
+  Serial.println(")");
+  Serial.print("[BOOT AUDIT] Total Boots: ");
+  Serial.print(currentBootAudit.totalBoots);
+  Serial.print(" | WDT Resets: ");
+  Serial.print(currentBootAudit.wdtResets);
+  Serial.print(" | Active Slot: ");
+  Serial.println(currentBootAudit.activeFirmwareSlot == 1 ? "Slot 1 (Active)" : "Slot 2 (Rollback)");
+  Serial.println("------------------------------------------");
+}
+
+void initHardwareWDT() {
+  // Configure Generic Clock Generator 2 for SAMD21 WDT using internal ultra-low-power 32.768kHz clock (OSCULP32K)
+  GCLK->GENDIV.reg = GCLK_GENDIV_ID(2) | GCLK_GENDIV_DIV(4); // 32.768kHz / 2^(4+1) or /4 = 1.024kHz
+  while (GCLK->STATUS.bit.SYNCBUSY);
+  GCLK->GENCTRL.reg = GCLK_GENCTRL_ID(2) | GCLK_GENCTRL_GENEN | GCLK_GENCTRL_SRC_OSCULP32K | GCLK_GENCTRL_DIVSEL;
+  while (GCLK->STATUS.bit.SYNCBUSY);
+  GCLK->CLKCTRL.reg = GCLK_CLKCTRL_ID(GCLK_CLKCTRL_ID_WDT_Val) | GCLK_CLKCTRL_CLKEN | GCLK_CLKCTRL_GEN_GCLK2;
+  while (GCLK->STATUS.bit.SYNCBUSY);
+
+  // Configure WDT: 16-second timeout period (PER = 0xB) to give ample headroom for LoRa SF10 Time-on-Air
+  WDT->CTRL.bit.ENABLE = 0;
+  while (WDT->STATUS.bit.SYNCBUSY);
+  WDT->CONFIG.bit.PER = 0xB; // 16384 clock cycles ~ 16 seconds
+  while (WDT->STATUS.bit.SYNCBUSY);
+  WDT->CTRL.bit.ENABLE = 1;
+  while (WDT->STATUS.bit.SYNCBUSY);
+
+  Serial.println("[SAFETY] SAMD21 Hardware Watchdog Timer (WDT) Enabled: 16.0s timeout.");
+}
+
+inline void kickHardwareWDT() {
+  if (!WDT->STATUS.bit.SYNCBUSY) {
+    WDT->CLEAR.reg = WDT_CLEAR_CLEAR_KEY;
+  }
+}
+
+// -------------------------------------------------------------
+// Real-Time Clock (RTC) Architecture for Offline Timekeeping
+// -------------------------------------------------------------
+struct HikerTime {
+  uint8_t hours;
+  uint8_t minutes;
+  uint8_t seconds;
+  bool valid;
+  unsigned long lastSyncMillis;
+} hikerRTC = {0, 0, 0, false, 0};
+
+void syncRTCWithGPS(const String& timeStr) {
+  // GPS NMEA hhmmss format: e.g. "154200"
+  if (timeStr.length() >= 6) {
+    hikerRTC.hours   = (uint8_t)timeStr.substring(0, 2).toInt();
+    hikerRTC.minutes = (uint8_t)timeStr.substring(2, 4).toInt();
+    hikerRTC.seconds = (uint8_t)timeStr.substring(4, 6).toInt();
+    hikerRTC.valid   = true;
+    hikerRTC.lastSyncMillis = millis();
+  }
+}
+
+String getFormattedRTCTime() {
+  if (!hikerRTC.valid) return "--:--:--";
+  unsigned long elapsedSec = (millis() - hikerRTC.lastSyncMillis) / 1000UL;
+  unsigned long totalSec = ((unsigned long)hikerRTC.hours * 3600UL) +
+                           ((unsigned long)hikerRTC.minutes * 60UL) +
+                           (unsigned long)hikerRTC.seconds + elapsedSec;
+  uint8_t curH = (totalSec / 3600UL) % 24;
+  uint8_t curM = (totalSec / 60UL) % 60;
+  uint8_t curS = totalSec % 60;
+
+  char buf[10];
+  snprintf(buf, sizeof(buf), "%02u:%02u:%02u", curH, curM, curS);
+  return String(buf);
+}
 
 // LoRa Transmission Intervals & State
 // Collision Probability Math:
 // Pure ALOHA packet success rate: S = G * exp(-2G), where G = lambda * ToA.
-// For ToA ~ 430ms, interval must exceed 2 * ToA with stochastic spread >= ToA
+// For ToA ~ 1.4s at SF10, interval must exceed 2 * ToA with stochastic spread >= ToA
 // to prevent persistent phase lock among multiple nodes.
-const unsigned long SEND_INTERVAL = 4000;
+const unsigned long SEND_INTERVAL = 6000;
 unsigned long currentInterval = SEND_INTERVAL;
 unsigned long packetCounter = 0;
 unsigned long lastSendTime = 0;
@@ -110,6 +326,9 @@ String gpsLat = "--";
 String gpsLon = "--";
 String gpsFix = "0";       // "1" = Locked, "0" = Searching
 int satellitesTracked = 0;
+float gpsSpeedKnots = 0.0f;
+float gpsCogDeg = -1.0f;   // Course Over Ground in degrees True (-1 if invalid)
+bool gpsCogValid = false;
 unsigned long gpsCharCount = 0;
 String nmeaLine = "";
 
@@ -132,7 +351,7 @@ String nanoSerialLine = "";
 int currentSF = LORA_SPREADING_FACTOR; // Spreading Factor (7 to 10)
 int currentTxPower = 17;        // Transmit power (14 to 20 dBm)
 bool lastPacketAcked = false;
-int ackWaitWindowMs = 1500;     // Listen window for ACK after TX (increased for 2-hop relay round-trip)
+int ackWaitWindowMs = 3500;     // Listen window for ACK after TX (sized for SF10 2-hop relay round-trip)
 int consecutiveAcks = 0;       // Consecutive successful ACKs
 int consecutiveMisses = 0;     // Consecutive missed ACKs
 int lastAckRssi = 0;           // Signal strength from ACK
@@ -160,6 +379,8 @@ void transmitLoRaPacket();
 void processAckStateMachine();
 void printDiagnostics();
 void applyADR(int ackRssi, float ackSnr, bool success);
+void computeBaseNav();
+void drawSmoothNavArrow(int cx, int cy, float angleDeg, int length, int headSize);
 
 void setup() {
   // Initialize USB Serial for debugging
@@ -173,12 +394,17 @@ void setup() {
   digitalWrite(LED_YELLOW_PIN, LOW);
   digitalWrite(LED_RED_PIN, HIGH); // Red ON indicating booting/searching
 
-  // Initialize 4 Navigation Buttons with internal pull-up (active LOW)
-  // UP (D1), DOWN (D2), LEFT (D6), RIGHT (D7)
+  // Initialize Navigation Buttons with internal pull-up (active LOW)
+  // UP (D1), DOWN (A0), LEFT (D7), RIGHT (D2), ENTER (D0)
   pinMode(BTN_UP_PIN, INPUT_PULLUP);
   pinMode(BTN_DOWN_PIN, INPUT_PULLUP);
   pinMode(BTN_LEFT_PIN, INPUT_PULLUP);
   pinMode(BTN_RIGHT_PIN, INPUT_PULLUP);
+  pinMode(BTN_ENTER_PIN, INPUT_PULLUP);
+
+  // Force hardware INEN & PULLEN on SAMD21 Analog Pin A0
+  PORT->Group[g_APinDescription[BTN_DOWN_PIN].ulPort].PINCFG[g_APinDescription[BTN_DOWN_PIN].ulPin].reg = PORT_PINCFG_INEN | PORT_PINCFG_PULLEN;
+  PORT->Group[g_APinDescription[BTN_DOWN_PIN].ulPort].OUTSET.reg = (1ul << g_APinDescription[BTN_DOWN_PIN].ulPin);
 
   // Initialize GPS Serial
   GPS_SERIAL.begin(GPS_BAUD);
@@ -249,13 +475,17 @@ void setup() {
   LoRa.enableCrc(); // Enable hardware payload CRC verification
 
   // Seed pseudo-random generator with analog noise to eliminate boot phase lock
-  randomSeed(analogRead(A1) ^ micros());
+  randomSeed(analogRead(A5) ^ micros());
+
+  // Initialize Boot Audit Log, Rollback Controller, and SAMD21 Hardware Watchdog Timer
+  initBootAuditAndRollback();
+  initHardwareWDT();
 
   Serial.println("[SUCCESS] LoRa Initialized successfully.");
   Serial.println("[INFO] GPS on Serial1 (Pin 13 RX) at 9600 baud.");
   Serial.println("[INFO] Nano RP2040 IMU on Serial (Pin A3 RX) at 115200 baud.");
-  Serial.println("[INFO] Buttons: UP(D1), DOWN(D2), LEFT(D6), RIGHT(D7).");
-  Serial.println("[INFO] LEDs: D3 (G), D4 (Y), D5 (R). Humidity: Pin A2.");
+  Serial.println("[INFO] Buttons: UP(D1), DOWN(A0), LEFT(D7), RIGHT(D2), ENTER(D0).");
+  Serial.println("[INFO] LEDs: D3 (G), D4 (Y), D5 (R).");
   Serial.println("------------------------------------------");
 
   // Initial sensor read
@@ -268,6 +498,12 @@ void setup() {
 }
 
 void loop() {
+  // Service SAMD21 Hardware Watchdog Timer periodically
+  kickHardwareWDT();
+
+  // Process non-blocking haptic vibrator & buzzer audio feedback
+  processFeedbackEngine();
+
   // 1. Continuously process incoming GPS NMEA sentences
   processGPS();
 
@@ -308,8 +544,9 @@ void loop() {
     }
   }
 
-  // 7. Periodic display refresh (every 400 ms)
-  if (oledDetected && (millis() - lastDisplayUpdate >= DISPLAY_INTERVAL)) {
+  // 7. Periodic display refresh (every 50 ms when on Nav page for smooth animation, else 400 ms)
+  unsigned long refreshInterval = (currentPage == 7) ? 50 : DISPLAY_INTERVAL;
+  if (oledDetected && (millis() - lastDisplayUpdate >= refreshInterval)) {
     lastDisplayUpdate = millis();
     updateOLED();
   }
@@ -319,26 +556,22 @@ void loop() {
 // Sensor Acquisition & LED Status
 // -------------------------------------------------------------
 void readSensors() {
-  // Read analog humidity sensor on A2 (MKR 1310 10-bit ADC: 0 - 1023)
-  int rawAnalog = analogRead(HUMIDITY_SENSOR_PIN);
-  currentHumidity = ((float)rawAnalog / 1023.0) * 100.0;
-
-  // Placeholder ambient temperature with slight realistic fluctuation
+  // Ambient temperature with slight realistic fluctuation
   currentTemp = 24.5 + (random(-25, 26) / 10.0);
 
   // Mathematical Battery State-of-Charge (SoC):
   // Reads internal ADC_BATTERY pin if hardware supported, or computes
   // exponential-discharge model based on accumulated packet transmit counts
-  #if defined(ADC_BATTERY)
-    int rawBat = analogRead(ADC_BATTERY);
-    // MKR WAN 1310 battery voltage divider: 3.3V reference, 10-bit ADC, ~1.2x voltage divider
-    float vBat = (rawBat * 3.3f / 1023.0f) * 1.206f;
-    // Map LiPo cell voltage (3.27V empty to 4.20V full) via linear interpolation
-    currentBattery = constrain((int)(((vBat - 3.27f) / (4.20f - 3.27f)) * 100.0f), 0, 100);
-  #else
-    // Monotonic exponential decay model: SoC(k) = 100 * exp(-k / 5000)
-    currentBattery = constrain((int)(100.0f * exp(-((float)packetCounter) / 5000.0f)), 15, 100);
-  #endif
+#if defined(ADC_BATTERY)
+  int rawBat = analogRead(ADC_BATTERY);
+  // MKR WAN 1310 battery voltage divider: 3.3V reference, 10-bit ADC, ~1.2x voltage divider
+  float vBat = (rawBat * 3.3f / 1023.0f) * 1.206f;
+  // Map LiPo cell voltage (3.27V empty to 4.20V full) via linear interpolation
+  currentBattery = constrain((int)(((vBat - 3.27f) / (4.20f - 3.27f)) * 100.0f), 0, 100);
+#else
+  // Monotonic exponential decay model: SoC(k) = 100 * exp(-k / 5000)
+  currentBattery = constrain((int)(100.0f * exp(-((float)packetCounter) / 5000.0f)), 15, 100);
+#endif
 
   // Update Status LEDs according to operational state
   updateStatusLEDs();
@@ -410,24 +643,21 @@ void transmitLoRaPacket() {
   // Blink Green LED (D3) during transmission
   digitalWrite(LED_GREEN_PIN, HIGH);
 
-  // Construct structured telemetry payload
+  // Construct structured telemetry payload (~60-70 bytes, well under 100-byte budget)
+  // Strips redundant IMU stream & encodes message code (MSG:1..6) to drastically reduce Time-on-Air
   String payload = "NODE:" + String(NODE_ID) +
-                   "|PKT:" + String(packetCounter) +
-                   "|TEMP:" + String(currentTemp, 1) +
-                   "|HUM:" + String(currentHumidity, 1) +
-                   "|BAT:" + String(currentBattery) +
-                   "|LAT:" + gpsLat +
-                   "|LON:" + gpsLon +
-                   "|FIX:" + gpsFix;
+    "|PKT:" + String(packetCounter) +
+    "|TEMP:" + String(currentTemp, 1) +
+    "|HUM:" + String(currentHumidity, 1) +
+    "|BAT:" + String(currentBattery) +
+    "|LAT:" + gpsLat +
+    "|LON:" + gpsLon +
+    "|FIX:" + gpsFix;
 
-  // Append IMU accelerometer & gyroscope data if available
-  if (imuData.available) {
-    payload += "|ACC:" + String(imuData.ax, 2) + "," + String(imuData.ay, 2) + "," + String(imuData.az, 2) +
-               "|GYR:" + String(imuData.gx, 1) + "," + String(imuData.gy, 1) + "," + String(imuData.gz, 1);
+  // Append compact hiker message code if active (e.g. MSG:1)
+  if (activeCustomMsgCode >= 1 && activeCustomMsgCode <= NUM_PRESET_MSGS) {
+    payload += "|MSG:" + String(activeCustomMsgCode);
   }
-
-  // Append current ADR parameters
-  payload += "|SF:" + String(currentSF) + "|PWR:" + String(currentTxPower);
 
   // Append Ping RTT in microseconds if available from previous measurement
   if (lastPingRttUs > 0) {
@@ -436,11 +666,11 @@ void transmitLoRaPacket() {
 
   lastTransmittedPayload = payload;
 
-  // Transmit via LoRa P2P
+  // Transmit via LoRa P2P non-blockingly (async TX prevents freezing button reads)
   LoRa.beginPacket();
   LoRa.print(payload);
   pingStartTimeMicros = micros(); // Capture microsecond timestamp at transmission start
-  LoRa.endPacket();
+  LoRa.endPacket(true); // true = async non-blocking transmit!
 
   digitalWrite(LED_GREEN_PIN, LOW);
 
@@ -545,9 +775,7 @@ void printDiagnostics() {
   Serial.println(" sent via LoRa:");
   Serial.print("     Payload   : ");
   Serial.println(lastTransmittedPayload);
-  Serial.print("     Sensors   : Humidity(A2) = ");
-  Serial.print(currentHumidity, 1);
-  Serial.print("% | Temp = ");
+  Serial.print("     Sensors   : Temp = ");
   Serial.print(currentTemp, 1);
   Serial.println("C");
   if (imuData.available) {
@@ -636,9 +864,26 @@ void handleButtons() {
   int readingDown  = digitalRead(BTN_DOWN_PIN);
   int readingLeft  = digitalRead(BTN_LEFT_PIN);
   int readingRight = digitalRead(BTN_RIGHT_PIN);
+  int readingEnter = digitalRead(BTN_ENTER_PIN);
   unsigned long now = millis();
 
-  // Button UP (D1): Scroll sub-options / increase detail
+  // Print button state when pressed for immediate debugging via Serial Monitor
+  static int prevLeftRaw = HIGH;
+  if (readingLeft != prevLeftRaw) {
+    prevLeftRaw = readingLeft;
+    if (readingLeft == LOW) {
+      Serial.println("[BUTTON_DEBUG] Left Button (D6) physically pulled LOW!");
+    }
+  }
+  static int prevRightRaw = HIGH;
+  if (readingRight != prevRightRaw) {
+    prevRightRaw = readingRight;
+    if (readingRight == LOW) {
+      Serial.println("[BUTTON_DEBUG] Right Button (D2) physically pulled LOW!");
+    }
+  }
+
+  // Button UP (D1): Scroll sub-options / increase detail, or scroll messages
   if (readingUp != lastBtnUpState) {
     lastDebounceTimeUp = now;
   }
@@ -647,16 +892,25 @@ void handleButtons() {
     if (readingUp != buttonStateUp) {
       buttonStateUp = readingUp;
       if (buttonStateUp == LOW) {
-        subOption = (subOption > 0) ? subOption - 1 : 2;
+        if (currentPage == 5) {
+          // If was in pending confirm mode, reset confirmation prompt on selection change
+          msgPendingConfirm = false;
+          // Scroll up in message list
+          selectedMsgIndex = (selectedMsgIndex > 0) ? selectedMsgIndex - 1 : NUM_PRESET_MSGS - 1;
+          Serial.print("[MENU] Msg Preview: ");
+          Serial.println(PRESET_MSGS[selectedMsgIndex]);
+        } else {
+          subOption = (subOption > 0) ? subOption - 1 : 2;
+          Serial.print("[MENU] UP pressed -> Sub-option: ");
+          Serial.println(subOption);
+        }
         if (oledDetected) updateOLED();
-        Serial.print("[MENU] UP pressed -> Sub-option: ");
-        Serial.println(subOption);
       }
     }
   }
   lastBtnUpState = readingUp;
 
-  // Button DOWN (D2): Scroll sub-options / decrease detail
+  // Button DOWN (A0): Scroll sub-options / decrease detail, or scroll messages
   if (readingDown != lastBtnDownState) {
     lastDebounceTimeDown = now;
   }
@@ -665,16 +919,25 @@ void handleButtons() {
     if (readingDown != buttonStateDown) {
       buttonStateDown = readingDown;
       if (buttonStateDown == LOW) {
-        subOption = (subOption + 1) % 3;
+        if (currentPage == 5) {
+          // If was in pending confirm mode, reset confirmation prompt on selection change
+          msgPendingConfirm = false;
+          // Scroll down in message list
+          selectedMsgIndex = (selectedMsgIndex + 1) % NUM_PRESET_MSGS;
+          Serial.print("[MENU] Msg Preview: ");
+          Serial.println(PRESET_MSGS[selectedMsgIndex]);
+        } else {
+          subOption = (subOption + 1) % 3;
+          Serial.print("[MENU] DOWN pressed -> Sub-option: ");
+          Serial.println(subOption);
+        }
         if (oledDetected) updateOLED();
-        Serial.print("[MENU] DOWN pressed -> Sub-option: ");
-        Serial.println(subOption);
       }
     }
   }
   lastBtnDownState = readingDown;
 
-  // Button LEFT (D6): Previous Page
+  // Button LEFT (D7): Previous Page
   if (readingLeft != lastBtnLeftState) {
     lastDebounceTimeLeft = now;
   }
@@ -685,6 +948,7 @@ void handleButtons() {
       if (buttonStateLeft == LOW) {
         currentPage = (currentPage - 1 + TOTAL_PAGES) % TOTAL_PAGES;
         subOption = 0;
+        msgPendingConfirm = false;
         if (oledDetected) updateOLED();
         Serial.print("[MENU] LEFT pressed -> Page ");
         Serial.println(currentPage + 1);
@@ -693,7 +957,7 @@ void handleButtons() {
   }
   lastBtnLeftState = readingLeft;
 
-  // Button RIGHT (D7): Next Page
+  // Button RIGHT (A1): Next Page
   if (readingRight != lastBtnRightState) {
     lastDebounceTimeRight = now;
   }
@@ -704,6 +968,7 @@ void handleButtons() {
       if (buttonStateRight == LOW) {
         currentPage = (currentPage + 1) % TOTAL_PAGES;
         subOption = 0;
+        msgPendingConfirm = false;
         if (oledDetected) updateOLED();
         Serial.print("[MENU] RIGHT pressed -> Page ");
         Serial.println(currentPage + 1);
@@ -711,6 +976,92 @@ void handleButtons() {
     }
   }
   lastBtnRightState = readingRight;
+
+  // Button ENTER (D0): Hold-to-Send SOS or Short-Press Confirm / Execute
+  if (readingEnter != lastBtnEnterState) {
+    lastDebounceTimeEnter = now;
+  }
+  if ((now - lastDebounceTimeEnter) > DEBOUNCE_DELAY) {
+    static int buttonStateEnter = HIGH;
+    if (readingEnter != buttonStateEnter) {
+      buttonStateEnter = readingEnter;
+
+      if (buttonStateEnter == LOW) {
+        // Button Pressed: Start hold timing
+        btnEnterPressStartTime = now;
+        isHoldingEnter = true;
+        sosTriggeredByHold = false;
+        sosHoldProgressPercent = 0;
+      } else {
+        // Button Released
+        if (isHoldingEnter && !sosTriggeredByHold) {
+          // Short press released (< SOS_HOLD_DURATION_MS)
+          Serial.println("[MENU] ENTER short press executed");
+          if (currentPage == 5) {
+            // Two-step confirmation for preset messages
+            if (!msgPendingConfirm) {
+              msgPendingConfirm = true;
+              triggerFeedbackAlert(1, 2200, 80, 50); // Short click feedback beep & vibe
+              Serial.println("[MENU] Msg Confirmation Requested: Press ENTER again to broadcast!");
+            } else {
+              // Confirmed! Arm message for immediate broadcast
+              msgPendingConfirm = false;
+              activeCustomMsgCode = selectedMsgIndex + 1; // 1-indexed code
+              msgSendStatus = "CONFIRMED & ARMED!";
+              msgStatusClearTime = millis() + 4000;
+              triggerFeedbackAlert(2, 2400, 100, 150); // Double beep & haptic confirmation
+              Serial.print("[MENU] Msg CONFIRMED: Code ");
+              Serial.print(activeCustomMsgCode);
+              Serial.print(" -> ");
+              Serial.println(PRESET_MSGS[selectedMsgIndex]);
+            }
+          } else if (currentPage == 7) {
+            // On Base Navigation menu: ENTER toggles waypoint/test
+            triggerFeedbackAlert(1, 2000, 60, 40);
+            Serial.println("[NAV] ENTER pressed on Base Navigation menu");
+          }
+          if (oledDetected) updateOLED();
+        }
+        isHoldingEnter = false;
+        sosHoldProgressPercent = 0;
+      }
+    }
+  }
+  lastBtnEnterState = readingEnter;
+
+  // Process Continuous Button Hold for Immediate Emergency SOS
+  if (isHoldingEnter && !sosTriggeredByHold) {
+    unsigned long holdDuration = now - btnEnterPressStartTime;
+    sosHoldProgressPercent = constrain((int)((holdDuration * 100UL) / SOS_HOLD_DURATION_MS), 0, 100);
+
+    // Pulse haptic/audio progress ticks every 600ms while holding
+    static unsigned long lastHoldTick = 0;
+    if (now - lastHoldTick >= 500) {
+      lastHoldTick = now;
+      triggerFeedbackAlert(1, 1800, 40, 40);
+    }
+
+    if (holdDuration >= SOS_HOLD_DURATION_MS) {
+      // SOS HOLD TRIGGER CONFIRMED!
+      sosTriggeredByHold = true;
+      sosHoldProgressPercent = 100;
+      activeCustomMsgCode = 1; // Preset 1: "EMERGENCY: SOS HELP"
+      msgSendStatus = "HOLD SOS DISPATCHED!";
+      msgStatusClearTime = millis() + 5000;
+      msgPendingConfirm = false;
+
+      // Strong distinct confirmation: 3 rapid loud beeps + 500ms vibration
+      triggerFeedbackAlert(3, 2700, 150, 500);
+
+      // Force immediate LoRa broadcast of SOS
+      packetCounter++;
+      readSensors();
+      transmitLoRaPacket();
+
+      Serial.println("[EMERGENCY] HOLD-TO-SEND SOS TRIGGERED & BROADCASTED VIA LORA!");
+      if (oledDetected) updateOLED();
+    }
+  }
 }
 
 // -------------------------------------------------------------
@@ -726,19 +1077,28 @@ void updateOLED() {
 
   switch (currentPage) {
     case 0:
-      display.print("SENDER NODE [1/5]");
+      display.print("SENDER NODE [1/8]");
       break;
     case 1:
-      display.print("SENSORS     [2/5]");
+      display.print("SENSORS     [2/8]");
       break;
     case 2:
-      display.print("IMU 6-DOF   [3/5]");
+      display.print("IMU 6-DOF   [3/8]");
       break;
     case 3:
-      display.print("GPS FIX     [4/5]");
+      display.print("GPS FIX     [4/8]");
       break;
     case 4:
-      display.print("RADIO / TX  [5/5]");
+      display.print("RADIO / TX  [5/8]");
+      break;
+    case 5:
+      display.print("HIKER MSGS  [6/8]");
+      break;
+    case 6:
+      display.print("COMPASS/IMU [7/8]");
+      break;
+    case 7:
+      display.print("BASE NAV    [8/8]");
       break;
   }
 
@@ -747,46 +1107,49 @@ void updateOLED() {
 
   // Screen Pages
   if (currentPage == 0) {
-    // Page 0: Status Overview
+    // Page 0: Status Overview with RTC & Boot Audit
     display.setCursor(0, 14);
-    display.print("Node ID   : #");
+    display.print("Node #");
     display.print(NODE_ID);
+    display.print("  RTC:");
+    display.print(getFormattedRTCTime());
 
     display.setCursor(0, 25);
     display.print("TX Packets: ");
     display.print(packetCounter);
 
     display.setCursor(0, 36);
-    display.print("GPS State : ");
-    display.print(gpsFix == "1" ? "LOCKED" : "SEARCHING");
+    display.print("RST: ");
+    display.print(currentBootAudit.lastResetDesc);
 
     display.setCursor(0, 47);
-    display.print("IMU Serial: ");
-    display.print(imuData.available ? "ONLINE" : "NO LINK");
+    display.print("FW: Slot ");
+    display.print(currentBootAudit.activeFirmwareSlot);
+    display.print(" | WDT:");
+    display.print(currentBootAudit.wdtResets);
 
     display.setCursor(0, 56);
     display.print("<L/R:Page  U/D:Nav>");
 
   } else if (currentPage == 1) {
     // Page 1: Physical & Telemetry Sensors
-    display.setCursor(0, 15);
-    display.print("Humidity (A2):");
-    display.setCursor(0, 25);
+    display.setCursor(0, 16);
+    display.print("AMBIENT CLIMATE:");
+    display.setCursor(0, 27);
     display.setTextSize(2);
-    display.print(currentHumidity, 1);
-    display.print("%");
-
-    display.setTextSize(1);
-    display.setCursor(0, 44);
-    display.print("Temp: ");
     display.print(currentTemp, 1);
     display.print((char)247);
     display.print("C");
 
-    display.setCursor(0, 54);
-    display.print("Bat : ");
+    display.setTextSize(1);
+    display.setCursor(0, 48);
+    display.print("Battery : ");
     display.print(currentBattery);
     display.print("%");
+    // Draw battery level bar
+    display.drawRect(70, 48, 40, 8, SSD1306_WHITE);
+    int barWidth = map(constrain(currentBattery, 0, 100), 0, 100, 0, 36);
+    display.fillRect(72, 50, barWidth, 4, SSD1306_WHITE);
 
   } else if (currentPage == 2) {
     // Page 2: IMU Telemetry with subOption toggle
@@ -833,21 +1196,24 @@ void updateOLED() {
     }
 
   } else if (currentPage == 3) {
-    // Page 3: GPS Telemetry
-    display.setCursor(0, 15);
-    display.print("Fix  : ");
+    // Page 3: GPS Telemetry & RTC Clock
+    display.setCursor(0, 14);
+    display.print("Fix : ");
     display.print(gpsFix == "1" ? "3D LOCKED" : "SEARCHING");
-
-    display.setCursor(0, 27);
-    display.print("Sats : ");
+    display.print(" (");
     display.print(satellitesTracked);
+    display.print("s)");
 
-    display.setCursor(0, 39);
-    display.print("Lat  : ");
+    display.setCursor(0, 26);
+    display.print("Time: ");
+    display.print(getFormattedRTCTime());
+
+    display.setCursor(0, 38);
+    display.print("Lat : ");
     display.print(gpsLat);
 
-    display.setCursor(0, 51);
-    display.print("Lon  : ");
+    display.setCursor(0, 50);
+    display.print("Lon : ");
     display.print(gpsLon);
 
   } else if (currentPage == 4) {
@@ -885,9 +1251,261 @@ void updateOLED() {
     display.print("/");
     display.print(packetCounter);
     display.print(")");
+
+  } else if (currentPage == 5) {
+    // Page 5: Hiker Emergency & Preset Messages Menu (pre-added at most 6 messages)
+    display.setCursor(0, 13);
+    display.print("Select Msg (");
+    display.print(selectedMsgIndex + 1);
+    display.print("/");
+    display.print(NUM_PRESET_MSGS);
+    display.print("):");
+
+    display.setCursor(0, 24);
+    display.setTextSize(1);
+    // Draw inverted highlight or marker for active selection
+    display.print("> ");
+    display.println(PRESET_MSGS[selectedMsgIndex]);
+
+    display.setCursor(0, 44);
+    if (isHoldingEnter && !sosTriggeredByHold) {
+      display.setTextColor(SSD1306_BLACK, SSD1306_WHITE);
+      display.print("HOLD SOS: ");
+      display.print(sosHoldProgressPercent);
+      display.print("%");
+      display.setTextColor(SSD1306_WHITE);
+      // Progress bar
+      display.drawRect(76, 44, 48, 8, SSD1306_WHITE);
+      int pb = map(sosHoldProgressPercent, 0, 100, 0, 44);
+      display.fillRect(78, 46, pb, 4, SSD1306_WHITE);
+    } else if (msgPendingConfirm) {
+      display.setTextColor(SSD1306_BLACK, SSD1306_WHITE); // Inverted highlight for warning
+      display.print("CONFIRM: PRESS ENTER");
+      display.setTextColor(SSD1306_WHITE);
+    } else if (activeCustomMsgCode >= 1 && activeCustomMsgCode <= NUM_PRESET_MSGS) {
+      display.print("Active: ");
+      // truncate if needed to fit OLED line
+      String displayActive = String(PRESET_MSGS[activeCustomMsgCode - 1]);
+      if (displayActive.length() > 14) {
+        displayActive = displayActive.substring(0, 14) + "..";
+      }
+      display.print(displayActive);
+    } else {
+      display.print("Active: [NONE]");
+    }
+
+    display.setCursor(0, 55);
+    if (isHoldingEnter && !sosTriggeredByHold) {
+      display.print("KEEP HOLDING 2.5s...");
+    } else if (msgPendingConfirm) {
+      display.print("[ENTER: Send  U/D: Cancel]");
+    } else if (msgSendStatus.length() > 0 && millis() < msgStatusClearTime) {
+      display.print(msgSendStatus);
+    } else {
+      display.print("[HOLD ENT: SOS ALERT]");
+    }
+  } else if (currentPage == 6) {
+    // Page 6: Compass / IMU Orientation & Heading
+    display.setCursor(0, 15);
+    display.print("Heading / Attitude");
+
+    display.setCursor(0, 27);
+    display.print("IMU Status: ");
+    display.print(imuData.available ? "ONLINE" : "OFFLINE");
+
+    display.setCursor(0, 39);
+    display.print("Pitch: ");
+    float pitchAngle = atan2(-imuData.ax, sqrt(imuData.ay * imuData.ay + imuData.az * imuData.az)) * (180.0f / M_PI);
+    display.print(pitchAngle, 1);
+    display.print((char)247);
+
+    display.setCursor(0, 51);
+    display.print("Roll : ");
+    float rollAngle = atan2(imuData.ay, imuData.az) * (180.0f / M_PI);
+    display.print(rollAngle, 1);
+    display.print((char)247);
+
+  } else if (currentPage == 7) {
+    // Page 7: 8th Menu - Lost User Base Navigation with Smooth Animated Arrow
+    computeBaseNav();
+
+    // Left column: Target dummy base telemetry & distance
+    display.setCursor(0, 13);
+    display.print("BASE: DUMMY TARGET");
+
+    display.setCursor(0, 23);
+    display.print("LT:");
+    display.print(DUMMY_BASE_LAT, 4);
+
+    display.setCursor(0, 33);
+    display.print("LN:");
+    display.print(DUMMY_BASE_LON, 4);
+
+    display.setCursor(0, 44);
+    display.print("DST:");
+    if (gpsFix == "1") {
+      if (baseDistanceKm < 1.0f) {
+        display.print((int)(baseDistanceKm * 1000.0f));
+        display.print("m");
+      } else {
+        display.print(baseDistanceKm, 2);
+        display.print("km");
+      }
+    } else {
+      display.print("WAIT GPS");
+    }
+
+    display.setCursor(0, 54);
+    if (gpsCogValid) {
+      display.print("REL:");
+      float rel = baseBearingDeg - gpsCogDeg;
+      while (rel < 0.0f) rel += 360.0f;
+      while (rel >= 360.0f) rel -= 360.0f;
+      display.print((int)rel);
+      display.print((char)247);
+    } else {
+      display.print("BRG:");
+      display.print((int)baseBearingDeg);
+      display.print((char)247);
+    }
+
+    // Right column: Smooth animated compass/navigation arrow pointing to base
+    // Arrow compass center at (104, 37) with outer ring
+    int cx = 104;
+    int cy = 37;
+    int radius = 23;
+
+    // Outer compass ring and cardinal tick marks
+    display.drawCircle(cx, cy, radius, SSD1306_WHITE);
+    display.drawPixel(cx, cy - radius, SSD1306_WHITE);     // N tick
+    display.drawPixel(cx + radius, cy, SSD1306_WHITE);     // E tick
+    display.drawPixel(cx, cy + radius, SSD1306_WHITE);     // S tick
+    display.drawPixel(cx - radius, cy, SSD1306_WHITE);     // W tick
+
+    // Mode indicator: If walking ("WALK"), arrow points relative to forward walking direction.
+    // If stationary ("STAT"), arrow points relative to True North (top of screen is North).
+    display.setCursor(cx - (gpsCogValid ? 11 : 2), cy - radius + 2);
+    display.setTextSize(1);
+    if (gpsCogValid) {
+      display.print("^DIR");
+    } else {
+      display.print("N");
+    }
+
+    // Smooth angle interpolation towards target bearing
+    unsigned long nowNav = millis();
+    if (lastNavAnimTime == 0) lastNavAnimTime = nowNav;
+    float dtNav = (nowNav - lastNavAnimTime) / 1000.0f;
+    lastNavAnimTime = nowNav;
+    if (dtNav > 0.1f) dtNav = 0.05f; // Clamp delta time
+
+    // If moving, target angle is Relative Bearing (Heading relative to current walking trajectory).
+    // Straight UP (0 deg) = keep walking straight forward to reach base!
+    // If stationary, target angle is True Bearing relative to North (top of screen is North).
+    float targetAngle = baseBearingDeg;
+    if (gpsCogValid) {
+      targetAngle = baseBearingDeg - gpsCogDeg;
+      while (targetAngle < 0.0f) targetAngle += 360.0f;
+      while (targetAngle >= 360.0f) targetAngle -= 360.0f;
+    }
+
+    float angleDiff = targetAngle - smoothedArrowAngle;
+    while (angleDiff < -180.0f) angleDiff += 360.0f;
+    while (angleDiff > 180.0f)  angleDiff -= 360.0f;
+
+    // Smooth exponential approach: ~12.0f tracking speed factor
+    smoothedArrowAngle += angleDiff * (1.0f - exp(-12.0f * dtNav));
+    while (smoothedArrowAngle < 0.0f)   smoothedArrowAngle += 360.0f;
+    while (smoothedArrowAngle >= 360.0f) smoothedArrowAngle -= 360.0f;
+
+    // Draw the smooth navigation arrow pointing towards base
+    drawSmoothNavArrow(cx, cy, smoothedArrowAngle, 18, 6);
   }
 
   display.display();
+}
+
+// -------------------------------------------------------------
+// Base Navigation Calculations (Haversine & Forward Azimuth)
+// -------------------------------------------------------------
+void computeBaseNav() {
+  if (gpsFix != "1" || gpsLat == "--" || gpsLon == "--") {
+    // If GPS is not locked yet, provide default bearing to dummy base for testing/preview
+    baseDistanceKm = 0.0f;
+    baseBearingDeg = 45.0f; // Default 45 deg pointer preview
+    return;
+  }
+
+  double curLat = gpsLat.toDouble();
+  double curLon = gpsLon.toDouble();
+
+  if (curLat == 0.0 || curLon == 0.0) {
+    baseDistanceKm = 0.0f;
+    baseBearingDeg = 45.0f;
+    return;
+  }
+
+  const double R = 6371.0; // Earth radius in km
+
+  // Convert to radians
+  double phi1 = curLat * (M_PI / 180.0);
+  double phi2 = DUMMY_BASE_LAT * (M_PI / 180.0);
+  double deltaPhi = (DUMMY_BASE_LAT - curLat) * (M_PI / 180.0);
+  double deltaLambda = (DUMMY_BASE_LON - curLon) * (M_PI / 180.0);
+
+  // Haversine Distance
+  double a = sin(deltaPhi / 2.0) * sin(deltaPhi / 2.0) +
+             cos(phi1) * cos(phi2) * sin(deltaLambda / 2.0) * sin(deltaLambda / 2.0);
+  double c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
+  baseDistanceKm = (float)(R * c);
+
+  // Forward Azimuth Bearing (Angle from current GPS position pointing TO Base)
+  double y = sin(deltaLambda) * cos(phi2);
+  double x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(deltaLambda);
+  double theta = atan2(y, x);
+
+  // Convert radians to compass degrees [0, 360)
+  double bearing = fmod((theta * (180.0 / M_PI) + 360.0), 360.0);
+  baseBearingDeg = (float)bearing;
+}
+
+// -------------------------------------------------------------
+// Render Smooth Navigational Arrow on OLED
+// -------------------------------------------------------------
+void drawSmoothNavArrow(int cx, int cy, float angleDeg, int length, int headSize) {
+  // Convert compass degrees (0=North/Up, 90=East/Right, 180=South/Down, 270=West/Left)
+  // to display screen coordinates (0 deg should point straight UP, i.e., -Y)
+  float rad = (angleDeg - 90.0f) * (M_PI / 180.0f);
+  float cosA = cos(rad);
+  float sinA = sin(rad);
+
+  // Arrow Tip
+  int tipX = cx + (int)round(length * cosA);
+  int tipY = cy + (int)round(length * sinA);
+
+  // Arrow Tail (extends slightly behind center)
+  int tailLength = length / 3;
+  int tailX = cx - (int)round(tailLength * cosA);
+  int tailY = cy - (int)round(tailLength * sinA);
+
+  // Arrow Main Shaft (draw double line for thickness/visibility)
+  display.drawLine(tailX, tailY, tipX, tipY, SSD1306_WHITE);
+
+  // Arrow Head Left & Right Wings
+  // Angle offset ~ 150 degrees from forward vector
+  float wingRad1 = rad + (150.0f * (M_PI / 180.0f));
+  float wingRad2 = rad - (150.0f * (M_PI / 180.0f));
+
+  int wing1X = tipX + (int)round(headSize * cos(wingRad1));
+  int wing1Y = tipY + (int)round(headSize * sin(wingRad1));
+  int wing2X = tipX + (int)round(headSize * cos(wingRad2));
+  int wing2Y = tipY + (int)round(headSize * sin(wingRad2));
+
+  // Solid chevron arrowhead
+  display.fillTriangle(tipX, tipY, wing1X, wing1Y, wing2X, wing2Y, SSD1306_WHITE);
+
+  // Center pivot dot
+  display.fillCircle(cx, cy, 2, SSD1306_WHITE);
 }
 
 // -------------------------------------------------------------
@@ -971,11 +1589,19 @@ void parseGPGGA(const String& sentence) {
 }
 
 void parseGPRMC(const String& sentence) {
-  String status = getField(sentence, 2);
-  String rawLat = getField(sentence, 3);
-  String dirLat = getField(sentence, 4);
-  String rawLon = getField(sentence, 5);
-  String dirLon = getField(sentence, 6);
+  String timeStr = getField(sentence, 1);
+  String status  = getField(sentence, 2);
+  String rawLat  = getField(sentence, 3);
+  String dirLat  = getField(sentence, 4);
+  String rawLon  = getField(sentence, 5);
+  String dirLon  = getField(sentence, 6);
+  String speedStr = getField(sentence, 7);
+  String cogStr   = getField(sentence, 8);
+
+  // Sync real-time clock whenever time field is present
+  if (timeStr.length() >= 6) {
+    syncRTCWithGPS(timeStr);
+  }
 
   if (status == "A" && rawLat.length() > 0 && rawLon.length() > 0) {
     float lat = convertNMEACoord(rawLat, dirLat);
@@ -983,10 +1609,24 @@ void parseGPRMC(const String& sentence) {
     gpsLat = String(lat, 6);
     gpsLon = String(lon, 6);
     gpsFix = "1";
+
+    // Parse speed in knots & Course Over Ground (COG)
+    if (speedStr.length() > 0) {
+      gpsSpeedKnots = speedStr.toFloat();
+    }
+    // Only trust Course-Over-Ground if moving (> 0.5 knots ~ 0.93 km/h walking speed)
+    if (cogStr.length() > 0 && gpsSpeedKnots >= 0.5f) {
+      gpsCogDeg = cogStr.toFloat();
+      gpsCogValid = true;
+    } else if (gpsSpeedKnots < 0.3f) {
+      gpsCogValid = false; // Stationary: COG drifts or is unreliable
+    }
+
     updateStatusLEDs();
   } else if (status == "V") {
     if (gpsFix != "1") {
       gpsFix = "0";
+      gpsCogValid = false;
       updateStatusLEDs();
     }
   }

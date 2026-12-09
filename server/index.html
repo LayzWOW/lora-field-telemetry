@@ -268,6 +268,42 @@
             font-weight: 500;
         }
 
+        /* Emergency / Hiker Message Alert Banner */
+        .msg-box {
+            padding: 0.625rem 0.75rem;
+            border-radius: 0.25rem;
+            border: 1px solid #fecaca;
+            background: #fef2f2;
+            color: #991b1b;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+
+        .msg-box.normal {
+            border: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            color: var(--text-body);
+            font-weight: 500;
+        }
+
+        .msg-tag {
+            font-size: 9px;
+            text-transform: uppercase;
+            padding: 0.125rem 0.375rem;
+            border-radius: 0.125rem;
+            background: #ef4444;
+            color: #ffffff;
+            letter-spacing: 0.05em;
+        }
+
+        .msg-tag.normal {
+            background: var(--border-med);
+            color: var(--text-dark);
+        }
+
         /* Sensors */
         .sensors-grid {
             display: grid;
@@ -588,6 +624,15 @@
                                 </span>
                             </div>
 
+                            ${d.message ? `
+                            <div class="msg-box ${d.message.includes('EMERGENCY') || d.message.includes('INJURY') || d.message.includes('LOST') ? '' : 'normal'}">
+                                <span class="msg-tag ${d.message.includes('EMERGENCY') || d.message.includes('INJURY') || d.message.includes('LOST') ? '' : 'normal'}">
+                                    ${d.message.includes('EMERGENCY') || d.message.includes('INJURY') || d.message.includes('LOST') ? 'ALERT' : 'MSG'}
+                                </span>
+                                <span>${d.message}</span>
+                            </div>
+                            ` : ''}
+
                             <!-- Ping / Speed Highlight Card -->
                             <div class="rtt-box">
                                 <div>
@@ -637,7 +682,7 @@
                             } else {
                                 markers[nodeId].setLatLng([lat, lon]);
                             }
-                            markers[nodeId].bindPopup("<b>Node #" + d.node_id + "</b><br>Ping: " + (d.ping_ms > 0 ? d.ping_ms.toFixed(1) + "ms" : "--") + "<br>Temp: " + d.temp + "°C | Hum: " + d.hum + "%");
+                            markers[nodeId].bindPopup("<b>Node #" + d.node_id + "</b><br>" + (d.message ? "<span style='color:#b91c1c;font-weight:bold;'>[" + d.message + "]</span><br>" : "") + "Ping: " + (d.ping_ms > 0 ? d.ping_ms.toFixed(1) + "ms" : "--") + "<br>Temp: " + d.temp + "°C | Hum: " + d.hum + "%");
                             map.panTo([lat, lon]);
 
                             const badge = document.getElementById('gpsFixBadge');
@@ -684,7 +729,7 @@
                         <div class="log-item">
                             <span class="font-medium text-black">Node #${h.node_id}</span>
                             <span class="text-muted tabular-nums">#${h.pkt_num}</span>
-                            <span class="text-dark tabular-nums">${h.ping_ms > 0 ? h.ping_ms.toFixed(1) + 'ms' : h.temp + '°C'}</span>
+                            ${h.message ? `<span style="color:#b91c1c;font-weight:600;font-size:10px;">${h.message}</span>` : `<span class="text-dark tabular-nums">${h.ping_ms > 0 ? h.ping_ms.toFixed(1) + 'ms' : h.temp + '°C'}</span>`}
                             <span class="text-faint tabular-nums">${timeStr}</span>
                         </div>`;
                     });
