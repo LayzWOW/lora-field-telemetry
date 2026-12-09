@@ -1,0 +1,23 @@
+# Compiled binaries
+node_monitor
+server/lora-gateway
+server/lora-gateway-arm64
+*.bin
+*.elf
+*.o
+
+# SQLite databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Arduino build artifacts
+build/
+*.hex
+
+# Operating system / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
