@@ -1,5 +1,4 @@
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,7 +10,6 @@
 #include <termios.h>
 #include <thread>
 #include <unistd.h>
-#include <vector>
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
@@ -52,7 +50,7 @@ static int open_serial_port(const char *port_path) {
     if (fd == -1)
         return -1;
 
-    struct termios options {};
+    struct termios options{};
     if (tcgetattr(fd, &options) != 0) {
         close(fd);
         return -1;
@@ -180,7 +178,8 @@ static void parse_incoming_line(const std::string &line) {
         }
     }
 
-    // Parse receiver RF telemetry output: "RF Quality : RSSI = -78 dBm | SNR = 6.20 dB"
+    // Parse receiver RF telemetry output: "RF Quality : RSSI = -78 dBm | SNR
+    // = 6.20 dB"
     if (line.find("RSSI = ") != std::string::npos) {
         size_t p_rssi = line.find("RSSI = ");
         size_t p_snr = line.find("SNR = ");
@@ -221,9 +220,7 @@ static void serial_reader_loop(int fd0, int fd1,
                 maxfd = fd1;
         }
 
-        struct timeval tv {
-            0, 250000
-        }; // 250 ms
+        struct timeval tv{0, 250000}; // 250 ms
         int sel = select(maxfd + 1, &fds, nullptr, nullptr, &tv);
 
         bool updated = false;
@@ -322,10 +319,9 @@ int main(int argc, char *argv[]) {
             const auto &n = snapshot[i];
             std::string node_label = "Node #" + std::to_string(i + 1);
             if (n.active) {
-                std::string sig =
-                    (!n.rssi.empty() && !n.snr.empty())
-                        ? (n.rssi + "dBm/" + n.snr + "dB")
-                        : "-";
+                std::string sig = (!n.rssi.empty() && !n.snr.empty())
+                                      ? (n.rssi + "dBm/" + n.snr + "dB")
+                                      : "-";
                 rows.push_back({
                     node_label,
                     n.fix.empty() ? "-" : n.fix,

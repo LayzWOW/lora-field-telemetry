@@ -13,7 +13,7 @@ An end-to-end LoRa telemetry, GPS tracking, and messaging system built around **
 | `receiver/receiver.ino` | **Receiver Node** — Listens for LoRa packets and forwards them over USB serial. |
 | `server/` | **Go Gateway & Web Dashboard** (`main.go`, `index.html`, `Makefile`) — Reads serial data from the receiver, logs telemetry and ping sessions to SQLite (`telemetry.db`), and serves an embedded web dashboard. |
 | `nano_rp2040_imu/nano_rp2040_imu.ino` | **IMU Companion Sketch** — Arduino Nano RP2040 IMU sketch. |
-| `node_monitor.c` | **C Node Monitor** — Standalone C utility for monitoring node output. |
+| `node_monitor.cpp` | **C++ Node Monitor** — Standalone FTXUI terminal dashboard for monitoring node output. |
 | `notes/` & `pictures/` | Project notes and reference images. |
 
 ---
@@ -59,8 +59,9 @@ Other `Makefile` targets:
 
 Connect the **Receiver** node via USB serial before starting the gateway, then open the web dashboard served by `lora-gateway`.
 
-### 3. Build the C Node Monitor (Optional)
+### 3. Build the C++ Node Monitor (Optional)
 ```bash
-gcc -o node_monitor node_monitor.c
-./node_monitor
+cmake -B build
+cmake --build build -j4
+./build/node_monitor
 ```
